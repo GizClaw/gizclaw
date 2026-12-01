@@ -805,9 +805,12 @@ func (run *turnRun) runGraph() (*runState, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	history, err := run.session.transformer.history.load(run.ctx, run.inputID)
+	history, afterInterruption, err := run.session.transformer.history.snapshot(run.ctx, run.inputID)
 	if err != nil {
 		return nil, "", err
+	}
+	if config.ToolInvoker != nil {
+		history = toolHistory(history[afterInterruption:])
 	}
 	messages := cloneMessages(history)
 	switch {

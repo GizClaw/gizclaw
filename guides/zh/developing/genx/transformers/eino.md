@@ -279,6 +279,8 @@ Store 在 Graph 前加载 versioned snapshot。只有配置列出的 field 会�
 
 History 接收可选的 `memory.HistoryReader`，通过 `Scope` 选择会话，并以有界 limit 读取近期的 user/assistant 文本。外部 Reader 模式不调用 Append，也不保留第二份持久化历史；宿主负责完整的原始文本输入、ASR transcript 和已交付回复的记录，以及下一轮读取前的写入完成屏障。`ExcludeTurnID` 排除当前输入，避免历史与当前 user message 重复。没有 Reader 时使用有界 Agent-local History。
 
+配置 `ToolInvoker` 时，Eino 为下一轮 Graph 准备的上下文从最近一次中断、无回复或无转录的用户轮次之后开始。工具已经发出而回复交付失败时，旧请求可能仍存在于 History 中。这个请求不能作为后续轮次的待补依据。边界之后已交付的澄清对话仍可用于续接，用户明确要求重播时则按新请求处理。
+
 Memory 使用可选的 provider-neutral `memory.Store`。每个 Recall 在 Graph 前执行，把有序 fact 渲染为 `- text` 行，写入声明的 string State field，并加入 `memory.recalled`。Recall 的 query 文本为空时（例如 Agent 主动开场 turn）跳过 Store，写入空结果而不是让本次 run 失败。Observe 在 delivery observation 后执行，只提交 pull-visible turn 与显式声明的 State fact binding。
 
 显式 `memory_observe` node 可使用 `text_from` 与 `turns_from` 向 Store 提交原始抽取材料；这些 binding 与 direct `facts` 互斥。Direct Facts 不调用模型抽取。`memory_recall.filters` 传递 provider-neutral filter；`attributes.kind` / `attributes.lane` 可用于筛选业务记忆。Store 是否支持对应过滤语义由 provider contract 决定。
