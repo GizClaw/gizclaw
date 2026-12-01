@@ -713,6 +713,51 @@ static int decode_test_pb_message(gzc_str_t payload, const pb_msgdesc_t *fields,
   return pb_decode(&stream, fields, message) ? GZC_OK : GZC_ERR_RPC;
 }
 
+static const char *const brightness_fields[] = {"brightness_percent"};
+static const char *const volume_fields[] = {"volume_percent"};
+static const gzc_mhs_capability_t mhs_discovery_expected[] = {
+    {"display.main", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_DISPLAY, brightness_fields, 1u},
+    {"led.status", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_LED, brightness_fields, 1u},
+    {"speaker.main", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_SPEAKER, volume_fields, 1u},
+    {"display.aux-2", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_DISPLAY, NULL, 0u},
+};
+
+typedef struct {
+  const char *const *expected;
+  size_t count;
+  size_t seen;
+} mhs_string_check_t;
+
+static bool check_mhs_string(pb_istream_t *stream, const pb_field_t *field, void **arg) {
+  (void)field;
+  mhs_string_check_t *check = *arg;
+  char actual[64];
+  const size_t size = stream->bytes_left;
+  return check->seen < check->count && size <= sizeof(actual) &&
+         size == strlen(check->expected[check->seen]) &&
+         pb_read(stream, (pb_byte_t *)actual, size) &&
+         memcmp(actual, check->expected[check->seen++], size) == 0;
+}
+
+static bool check_mhs_capability(pb_istream_t *stream, const pb_field_t *field, void **arg) {
+  (void)field;
+  size_t *seen = *arg;
+  if (*seen >= sizeof(mhs_discovery_expected) / sizeof(mhs_discovery_expected[0])) {
+    return false;
+  }
+  const gzc_mhs_capability_t *expected = &mhs_discovery_expected[(*seen)++];
+  mhs_string_check_t id = {&expected->id, 1u, 0u};
+  mhs_string_check_t fields = {expected->write_fields, expected->write_field_count, 0u};
+  gizclaw_rpc_v1_MhsV0InstanceCapability actual =
+      gizclaw_rpc_v1_MhsV0InstanceCapability_init_zero;
+  actual.id.funcs.decode = check_mhs_string;
+  actual.id.arg = &id;
+  actual.write_fields.funcs.decode = check_mhs_string;
+  actual.write_fields.arg = &fields;
+  return pb_decode(stream, gizclaw_rpc_v1_MhsV0InstanceCapability_fields, &actual) &&
+         actual.hwd == expected->hwd && id.seen == id.count && fields.seen == fields.count;
+}
+
 static bool count_repeated_message(pb_istream_t *stream, const pb_field_t *field, void **arg) {
   (void)field;
   size_t *count = (size_t *)(*arg);
@@ -3790,6 +3835,35 @@ int main(void) {
   if (expect(rc == GZC_OK, "client create") != 0) {
     return 1;
   }
+  {
+    char display_id[] = "display.main";
+    gzc_mhs_capability_t capabilities[sizeof(mhs_discovery_expected) /
+                                      sizeof(mhs_discovery_expected[0])];
+    memcpy(capabilities, mhs_discovery_expected, sizeof(capabilities));
+    capabilities[0].id = display_id;
+    if (expect(gzc_client_set_mhs_capabilities(client, capabilities,
+                                              sizeof(capabilities) / sizeof(capabilities[0])) == GZC_OK,
+               "register display, LED, and speaker MHS capabilities before connect") != 0) {
+      return 1;
+    }
+    display_id[0] = 'x';
+    capabilities[1].id = display_id;
+    const gzc_mhs_capability_t out_of_scope[] = {
+        {"wifi.main", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_WIFI, NULL, 0u},
+        {"display.main", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_DISPLAY, volume_fields, 1u},
+        {"led..status", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_LED, brightness_fields, 1u},
+    };
+    if (expect(gzc_client_set_mhs_capabilities(client, capabilities, 2u) ==
+                   GZC_ERR_INVALID_ARGUMENT, "reject duplicate MHS instance IDs") != 0) {
+      return 1;
+    }
+    for (size_t i = 0; i < sizeof(out_of_scope) / sizeof(out_of_scope[0]); ++i) {
+      if (expect(gzc_client_set_mhs_capabilities(client, &out_of_scope[i], 1u) ==
+                     GZC_ERR_INVALID_ARGUMENT, "reject invalid ID, HWD, or write field") != 0) {
+        return 1;
+      }
+    }
+  }
   giznet_v1_AdmissionCredential admission = giznet_v1_AdmissionCredential_init_zero;
   if (gzc_registration_token_credential(gzc_str_from_cstr("token"), &admission) != GZC_OK)
     return 1;
@@ -6211,8 +6285,13 @@ int main(void) {
     } else if (discovery[i] == gizclaw_rpc_v1_RpcMethod_RPC_METHOD_CLIENT_RPC_METHODS_LIST) {
       gizclaw_rpc_v1_ClientRpcMethodsListResponse list = gizclaw_rpc_v1_ClientRpcMethodsListResponse_init_zero;
       const int expected[] = {1, 2, 139, 133, 134, 135, 136, 137};
+      size_t seen = 0u;
+      list.mhs_v0.funcs.decode = check_mhs_capability;
+      list.mhs_v0.arg = &seen;
       rc = decode_test_pb_message(inbound_response.result_payload, gizclaw_rpc_v1_ClientRpcMethodsListResponse_fields, &list);
-      if (expect(rc == GZC_OK && list.methods_count == 8, "method discovery includes installed stream provider") != 0)
+      if (expect(rc == GZC_OK && list.methods_count == 8, "method discovery includes installed stream provider") != 0 ||
+          expect(seen == sizeof(mhs_discovery_expected) / sizeof(mhs_discovery_expected[0]),
+                 "method discovery carries exact writable and read-only instances") != 0)
         return 1;
       for (size_t j = 0; j < 8; j++) {
         if (expect((int)list.methods[j] == expected[j], "method discovery uses registry numbers") != 0)

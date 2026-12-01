@@ -55,4 +55,6 @@ Request 侧的字符串上限直接取自 contract：SSID 32 字节、sound 32 �
 
 ### MHS v0 HWD
 
-`gzc_rpc.h` 导出 `payload/mhs_v0.pb.h`。设备 provider 处理 `RPC_METHOD_CLIENT_MHS_V0_READ/WRITE`（133/134）：先解码外层实例 `id`、`ClientHwd`，再按 HWD 解码或编码内层 protobuf payload。wifi、ble、modem、battery、mic 只提供 read；display、led、speaker 提供 read/write。`client.rpc.methods.list` 只列出真实安装的 RPC handler。响应 bytes 在 respond callback 返回前必须保持有效。详细错误与实例约束见 [provider contract](/zh/developing/api/proto/rpc/client-provided-to-server)。
+`gzc_rpc.h` 导出 `payload/mhs_v0.pb.h`。设备通过配置的 `mhs_read` 和 `mhs_write` provider 处理 `RPC_METHOD_CLIENT_MHS_V0_READ/WRITE`（133/134）。先解码外层实例 `id` 和 `ClientHwd`，再按 HWD 解码或编码内层 Protobuf payload。响应字节在 respond callback 返回前必须保持有效。详细错误与实例约束见 [provider contract](/zh/developing/api/proto/rpc/client-provided-to-server)。
+
+连接前调用 `gzc_client_set_mhs_capabilities()`，将 target 真实存在的屏幕、状态灯和扬声器实例加入 `client.rpc.methods.list`。可写的屏幕或状态灯声明 `brightness_percent`，可写的扬声器声明 `volume_percent`。只读实例填空字段列表。SDK 会复制注册内容。Chat 是否可用还取决于设备的 RuntimeProfile 和工作流的工具配置。
