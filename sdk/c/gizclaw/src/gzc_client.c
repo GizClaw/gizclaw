@@ -2129,13 +2129,13 @@ static bool encode_capability_string(pb_ostream_t *stream, const pb_field_t *fie
 }
 
 static bool encode_capability_id(pb_ostream_t *stream, const pb_field_t *field,
-                                   void *const *arg) {
+                                 void *const *arg) {
   const gzc_mhs_capability_t *cap = *arg;
   return encode_capability_string(stream, field, cap->id);
 }
 
 static bool encode_capability_fields(pb_ostream_t *stream, const pb_field_t *field,
-                                       void *const *arg) {
+                                     void *const *arg) {
   const gzc_mhs_capability_t *cap = *arg;
   for (size_t i = 0; i < cap->write_field_count; ++i) {
     if (!encode_capability_string(stream, field, cap->write_fields[i])) {
@@ -2151,7 +2151,7 @@ typedef struct {
 } gzc_mhs_capability_list_t;
 
 static bool encode_mhs_capabilities(pb_ostream_t *stream, const pb_field_t *field,
-                                     void *const *arg) {
+                                    void *const *arg) {
   const gzc_mhs_capability_list_t *list = *arg;
   for (size_t i = 0; i < list->count; ++i) {
     const gzc_mhs_capability_t *cap = &list->entries[i];

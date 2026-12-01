@@ -3842,7 +3842,7 @@ int main(void) {
     memcpy(capabilities, mhs_discovery_expected, sizeof(capabilities));
     capabilities[0].id = display_id;
     if (expect(gzc_client_set_mhs_capabilities(client, capabilities,
-                                              sizeof(capabilities) / sizeof(capabilities[0])) == GZC_OK,
+                                               sizeof(capabilities) / sizeof(capabilities[0])) == GZC_OK,
                "register display, LED, and speaker MHS capabilities before connect") != 0) {
       return 1;
     }
@@ -3854,12 +3854,14 @@ int main(void) {
         {"led..status", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_LED, brightness_fields, 1u},
     };
     if (expect(gzc_client_set_mhs_capabilities(client, capabilities, 2u) ==
-                   GZC_ERR_INVALID_ARGUMENT, "reject duplicate MHS instance IDs") != 0) {
+                   GZC_ERR_INVALID_ARGUMENT,
+               "reject duplicate MHS instance IDs") != 0) {
       return 1;
     }
     for (size_t i = 0; i < sizeof(out_of_scope) / sizeof(out_of_scope[0]); ++i) {
       if (expect(gzc_client_set_mhs_capabilities(client, &out_of_scope[i], 1u) ==
-                     GZC_ERR_INVALID_ARGUMENT, "reject invalid ID, HWD, or write field") != 0) {
+                     GZC_ERR_INVALID_ARGUMENT,
+                 "reject invalid ID, HWD, or write field") != 0) {
         return 1;
       }
     }
