@@ -26,7 +26,9 @@ func TestGenXModelContextSendsUserAudioPartsAsBlobs(t *testing.T) {
 		schema.SystemMessage("be brief"),
 		schema.UserMessage("earlier"),
 		schema.AssistantMessage("reply", nil),
-		{Role: schema.User, UserInputMultiContent: testAudioParts("audio/opus", []byte{1}, []byte{2, 3})},
+		schema.UserMessage("unanswered"),
+		{Role: schema.User, Content: "current transcript", UserInputMultiContent: testAudioParts("audio/opus", []byte{1}, []byte{2, 3})},
+		schema.UserMessage("next turn"),
 	})
 	if err != nil {
 		t.Fatalf("genXModelContext() error = %v", err)
@@ -35,15 +37,15 @@ func TestGenXModelContextSendsUserAudioPartsAsBlobs(t *testing.T) {
 	for message := range context.Messages() {
 		messages = append(messages, message)
 	}
-	if len(messages) != 3 {
-		t.Fatalf("messages = %d, want 3", len(messages))
+	if len(messages) != 5 {
+		t.Fatalf("messages = %d, want 5 separate turns", len(messages))
 	}
-	contents, ok := messages[2].Payload.(genx.Contents)
-	if !ok || messages[2].Role != genx.RoleUser || len(contents) != 2 {
-		t.Fatalf("audio user message = %#v", messages[2])
+	contents, ok := messages[3].Payload.(genx.Contents)
+	if !ok || messages[3].Role != genx.RoleUser || len(contents) != 3 || contents[0] != genx.Text("current transcript") {
+		t.Fatalf("audio user message = %#v", messages[3])
 	}
 	for index, want := range [][]byte{{1}, {2, 3}} {
-		blob, ok := contents[index].(*genx.Blob)
+		blob, ok := contents[index+1].(*genx.Blob)
 		if !ok || blob.MIMEType != "audio/opus" || !bytes.Equal(blob.Data, want) {
 			t.Fatalf("audio part %d = %#v", index, contents[index])
 		}

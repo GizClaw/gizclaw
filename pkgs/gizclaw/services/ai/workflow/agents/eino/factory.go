@@ -1021,12 +1021,18 @@ func genXModelContext(input []*schema.Message, options ...model.Option) (genx.Mo
 			if err != nil {
 				return nil, err
 			}
+			// One Eino message is one user turn. The generic builder merges
+			// adjacent content with the same name and role.
+			contents := make(genx.Contents, 0, 1+len(audio))
 			if len(audio) == 0 || message.Content != "" {
-				builder.UserText(message.Name, message.Content)
+				contents = append(contents, genx.Text(message.Content))
 			}
 			for _, blob := range audio {
-				builder.UserBlob(message.Name, blob.MIMEType, blob.Data)
+				contents = append(contents, blob)
 			}
+			builder.Messages = append(builder.Messages, &genx.Message{
+				Role: genx.RoleUser, Name: message.Name, Payload: contents,
+			})
 		case schema.Assistant:
 			if message.ToolCallID != "" {
 				return nil, fmt.Errorf("eino: assistant message contains Tool result ID")

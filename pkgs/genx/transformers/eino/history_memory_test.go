@@ -10,8 +10,123 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GizClaw/gizclaw-go/pkgs/genx"
 	"github.com/GizClaw/gizclaw-go/pkgs/store/memory"
+	"github.com/cloudwego/eino/schema"
 )
+
+func TestToolHistoryDoesNotContinueUnansweredOrInterruptedTurns(t *testing.T) {
+	user := func(text string) memory.HistoryEntry {
+		return memory.HistoryEntry{ConversationID: "fixture", Role: memory.RoleUser, Text: text}
+	}
+	assistant := func(text string) memory.HistoryEntry {
+		return memory.HistoryEntry{ConversationID: "fixture", Role: memory.RoleAssistant, Text: text}
+	}
+	const song, brightness = "play the white heron song", "set the screen brightness to 40%"
+	selection := []memory.HistoryEntry{user("play a song"), assistant("which song?")}
+	interrupted := assistant("the player")
+	interrupted.Interrupted = true
+	for _, test := range []struct {
+		name      string
+		history   []memory.HistoryEntry
+		current   string
+		want      []string
+		tools     bool
+		localFail bool
+	}{
+		{name: "unanswered playback", history: []memory.HistoryEntry{user(song)}, current: brightness, want: []string{brightness}, tools: true},
+		{name: "interrupted reply", history: []memory.HistoryEntry{user(song), interrupted}, current: brightness, want: []string{brightness}, tools: true},
+		{name: "failed local turn", current: brightness, want: []string{brightness}, tools: true, localFail: true},
+		{name: "explicit replay", history: []memory.HistoryEntry{user(song)}, current: "play that again", want: []string{"play that again"}, tools: true},
+		{name: "answered selection", history: selection, current: "the second one", want: []string{"play a song", "which song?", "the second one"}, tools: true},
+		{name: "failed cancellation clears selection", history: append(slices.Clone(selection), user("cancel song selection")), current: "the second one", want: []string{"the second one"}, tools: true},
+		{name: "untranscribed user turn clears selection", history: append(slices.Clone(selection), user("")), current: "the second one", want: []string{"the second one"}, tools: true},
+		{name: "new selection following an orphan", history: append([]memory.HistoryEntry{user(song)}, selection...), current: "the second one", want: []string{"play a song", "which song?", "the second one"}, tools: true},
+		{name: "tool-free conversation retains history", history: []memory.HistoryEntry{user(song)}, current: brightness, want: []string{song, brightness}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			chat := &scriptedChatModel{rounds: [][]*schema.Message{{schema.AssistantMessage("reply", nil)}}}
+			config := chatConfig(&componentMapResolver{chat: chat})
+			config.Graph.Nodes[0].Inputs = map[string]Binding{"conversation": {From: "input.messages"}}
+			config.Graph.Nodes[0].Prompt.Messages = []PromptMessage{{Role: PromptSystem, Template: "system"}, {Placeholder: "conversation"}}
+			if !test.localFail {
+				history := slices.Clone(test.history)
+				slices.Reverse(history)
+				config.History = &HistoryConfig{Store: &recordingHistoryStore{events: &eventRecorder{}, entries: history}, Scope: "fixture", Limit: 20}
+			}
+			var invocations, replies int
+			if test.tools {
+				checkContext := func(conversation genx.ToolConversation) error {
+					if conversation.CurrentUser != test.current {
+						return fmt.Errorf("current user = %q, want %q", conversation.CurrentUser, test.current)
+					}
+					var history []string
+					for _, entry := range conversation.Messages[:conversation.ContinuationStart] {
+						if entry.Role == "user" || entry.Role == "assistant" {
+							history = append(history, entry.Content)
+						}
+					}
+					if !slices.Equal(history, test.want) {
+						return fmt.Errorf("verification input = %q, want %q", history, test.want)
+					}
+					return nil
+				}
+				proposal := schema.AssistantMessage("", []schema.ToolCall{{
+					ID: "fixture-call", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"},
+				}})
+				chat.rounds = slices.Insert(chat.rounds, 0, []*schema.Message{proposal})
+				lookup := genx.MustNewFuncTool[struct{}]("lookup", "looks up a value", genx.InvokeFunc[struct{}](
+					func(ctx context.Context, _ *genx.FuncCall, _ struct{}) (any, error) {
+						invocations++
+						conversation, ok := genx.ToolConversationFromContext(ctx)
+						if !ok {
+							return nil, errors.New("tool invocation has no conversation")
+						}
+						return struct{}{}, checkContext(conversation)
+					},
+				))
+				toolkit, err := genx.NewToolkit(lookup)
+				if err != nil {
+					t.Fatal(err)
+				}
+				config.ToolInvoker = toolkit
+				config.VerifyToolResponse = func(_ context.Context, conversation genx.ToolConversation, _ string) (string, error) {
+					replies++
+					return "", checkContext(conversation)
+				}
+			}
+			transformer, err := New(t.Context(), config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer transformer.Close()
+			if test.localFail {
+				if err := transformer.history.append(t.Context(), historyMessages(song, "the player"), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output, err := transformer.Transform(t.Context(), textInput(test.current))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := joinedText(drain(t, output)); got != "reply" {
+				t.Fatalf("reply = %q", got)
+			}
+			var sent []string
+			for _, message := range chat.inputs[0] {
+				if message.Role == schema.User || message.Role == schema.Assistant {
+					sent = append(sent, message.Content)
+				}
+			}
+			if !slices.Equal(sent, test.want) {
+				t.Fatalf("model history = %q, want %q", sent, test.want)
+			}
+			if test.tools && (invocations != 1 || replies != 1) {
+				t.Fatalf("tool invocations = %d, reply checks = %d, want one each", invocations, replies)
+			}
+		})
+	}
+}
 
 func TestHistoryAndMemoryUseStableScopesAndDeliveryOrder(t *testing.T) {
 	t.Parallel()
