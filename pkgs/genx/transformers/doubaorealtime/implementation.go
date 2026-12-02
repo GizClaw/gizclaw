@@ -102,6 +102,7 @@ type doubaoRealtimeOpener interface {
 }
 
 type doubaoRealtimeSession interface {
+	SessionID() string
 	SendAudio(context.Context, []byte) error
 	SendText(context.Context, string) error
 	EndASR(context.Context) error
@@ -695,9 +696,13 @@ func (r *doubaoRealtimeRuntime) providerLost(t *Transformer, output realtimeChun
 	if r == nil {
 		return
 	}
-	errText := "doubao realtime provider session lost"
-	if cause != nil {
-		errText = cause.Error()
+	if cause == nil {
+		cause = errors.New("doubao realtime provider session lost")
+	}
+	terminal := func(streamID, label string) *genx.StreamCtrl {
+		ctrl := &genx.StreamCtrl{StreamID: streamID, Label: label, EndOfStream: true}
+		genx.SetStreamError(ctrl, cause)
+		return ctrl
 	}
 	pttStreamID, pttActive, pttCommitted := r.pttTurn.discard()
 	stateStreamID, stateCapturing, stateActive := r.pushToTalk.abort()
@@ -723,46 +728,44 @@ func (r *doubaoRealtimeRuntime) providerLost(t *Transformer, output realtimeChun
 		_ = output.Push(&genx.MessageChunk{
 			Role: genx.RoleUser,
 			Part: genx.Text(""),
-			Ctrl: &genx.StreamCtrl{
-				StreamID:    pttStreamID,
-				Label:       doubaoRealtimeTranscriptLabel,
-				EndOfStream: true,
-				Error:       errText,
-			},
+			Ctrl: terminal(pttStreamID, doubaoRealtimeTranscriptLabel),
 		})
 	}
 
 	interruption := r.assistant.interruptRoutes(pttStreamID, false)
 	if pttActive && !pttCommitted {
+		if _, timedOut := errors.AsType[*pttASRTimeout](cause); timedOut && !interruption.interrupted {
+			interruption = realtimeAssistantInterruption{streamID: pttStreamID, interrupted: true, textOpen: true, audioOpen: !t.textOutput}
+		}
 		interruption.textStarted = false
 		interruption.audioStarted = false
 	}
-	if interruption.interrupted && interruption.textOpen {
-		if !interruption.textStarted {
-			_ = output.Push(&genx.MessageChunk{
-				Role: genx.RoleModel,
-				Part: genx.Text(""),
-				Ctrl: &genx.StreamCtrl{StreamID: interruption.streamID, Label: doubaoRealtimeAssistantLabel, BeginOfStream: true},
-			})
-		}
+	if interruption.textOpen && !interruption.textStarted {
 		_ = output.Push(&genx.MessageChunk{
 			Role: genx.RoleModel,
 			Part: genx.Text(""),
-			Ctrl: &genx.StreamCtrl{StreamID: interruption.streamID, Label: doubaoRealtimeAssistantLabel, EndOfStream: true, Error: errText},
+			Ctrl: &genx.StreamCtrl{StreamID: interruption.streamID, Label: doubaoRealtimeAssistantLabel, BeginOfStream: true},
 		})
 	}
-	if interruption.interrupted && interruption.audioOpen {
-		if !interruption.audioStarted {
-			_ = output.Push(&genx.MessageChunk{
-				Role: genx.RoleModel,
-				Part: &genx.Blob{MIMEType: t.outputMIMEType()},
-				Ctrl: &genx.StreamCtrl{StreamID: interruption.streamID, Label: doubaoRealtimeAssistantLabel, BeginOfStream: true},
-			})
-		}
+	if interruption.audioOpen && !interruption.audioStarted {
 		_ = output.Push(&genx.MessageChunk{
 			Role: genx.RoleModel,
 			Part: &genx.Blob{MIMEType: t.outputMIMEType()},
-			Ctrl: &genx.StreamCtrl{StreamID: interruption.streamID, Label: doubaoRealtimeAssistantLabel, EndOfStream: true, Error: errText},
+			Ctrl: &genx.StreamCtrl{StreamID: interruption.streamID, Label: doubaoRealtimeAssistantLabel, BeginOfStream: true},
+		})
+	}
+	if interruption.textOpen {
+		_ = output.Push(&genx.MessageChunk{
+			Role: genx.RoleModel,
+			Part: genx.Text(""),
+			Ctrl: terminal(interruption.streamID, doubaoRealtimeAssistantLabel),
+		})
+	}
+	if interruption.audioOpen {
+		_ = output.Push(&genx.MessageChunk{
+			Role: genx.RoleModel,
+			Part: &genx.Blob{MIMEType: t.outputMIMEType()},
+			Ctrl: terminal(interruption.streamID, doubaoRealtimeAssistantLabel),
 		})
 	}
 }
@@ -1044,7 +1047,7 @@ func (t *Transformer) sessionLoop(ctx context.Context, input genx.Stream, output
 			if stopForTerminalInput() {
 				return
 			}
-			slog.WarnContext(ctx, "doubao: realtime provider session lost; reconnecting", "error", err, "retryDelay", retryDelay)
+			slog.WarnContext(ctx, "doubao: realtime provider session lost; reconnecting", "error", err, "retryDelay", retryDelay, "upstream_session_id", session.SessionID())
 			if !t.waitRetry(workerCtx, output.Done(), reader.terminalDone(), retryDelay) {
 				continue
 			}
@@ -1104,7 +1107,7 @@ func (t *Transformer) processSession(
 	output *bufferStream,
 	session doubaoRealtimeSession,
 	runtime *doubaoRealtimeRuntime,
-) error {
+) (result error) {
 	var closeSessionOnce sync.Once
 	closeSession := func() {
 		closeSessionOnce.Do(func() {
@@ -1129,7 +1132,7 @@ func (t *Transformer) processSession(
 	assistant := runtime.assistant
 	pushToTalk := runtime.pushToTalk
 	pttTurn := runtime.pttTurn
-	pttASR := &doubaoRealtimePTTASRQueue{}
+	var pttASR pttASRWait
 	pttResponses := &doubaoRealtimePTTResponses{}
 	var pttControl sync.Mutex
 	// Order completion interrupts with PTT route replacement without holding a
@@ -1507,7 +1510,7 @@ func (t *Transformer) processSession(
 					}
 					if t.mode == ModePushToTalk {
 						pttControl.Lock()
-						generation := pttASR.peek(pttTurn.currentGeneration())
+						generation := pttASR.pending(pttTurn.currentGeneration())
 						pttTurn.updateHypothesisFor(generation, text)
 						pttControl.Unlock()
 						continue
@@ -1540,11 +1543,11 @@ func (t *Transformer) processSession(
 					}
 
 				case doubaospeech.EventASREnded:
-					slog.InfoContext(ctx, "doubao: ASR ended", "stream_id", streamIDs.input())
+					slog.InfoContext(ctx, "doubao: ASR ended", "stream_id", streamIDs.input(), "upstream_session_id", session.SessionID(), "event", event.Type)
 					if t.mode == ModePushToTalk {
 						pttControl.Lock()
-						pttGeneration, ok := pttASR.take()
-						if !ok {
+						pttGeneration := pttASR.finish()
+						if pttGeneration == 0 {
 							pttControl.Unlock()
 							continue
 						}
@@ -1903,8 +1906,12 @@ func (t *Transformer) processSession(
 		eventsResult <- err
 	}()
 	defer func() {
+		timeout := pttASR.stop()
 		closeSession()
 		<-eventsDone
+		if timeout != nil && ctx.Err() == nil && result != nil {
+			result = doubaoRealtimeRecoverable("finalize push-to-talk ASR", timeout)
+		}
 	}()
 
 	slog.InfoContext(ctx, "doubao: starting audio send loop")
@@ -2079,7 +2086,7 @@ func (t *Transformer) processSession(
 			// part-bearing BOS on the current route only declares that MIME
 			// channel and must not begin the route a second time.
 			if (newRoute || chunk.Part == nil) && t.mode == ModePushToTalk {
-				if pttASR.peek(0) != 0 {
+				if pttASR.pending(0) != 0 {
 					// Without the previous 459, FIFO cannot distinguish its late
 					// events from the new turn's events. Retain this unread BOS and
 					// close/join the old session before accepting any new audio.
@@ -2328,7 +2335,8 @@ func (t *Transformer) processSession(
 						return err
 					}
 				} else {
-					pttASR.add(pttTurn.currentGeneration())
+					generation := pttTurn.currentGeneration()
+					pttASR.begin(generation)
 					// Record the local input boundary before asking the provider to
 					// finish ASR. EndASR may synchronously release ASREnded to Recv.
 					if err := pttTurn.markInputEnded(); err != nil {
@@ -2338,6 +2346,8 @@ func (t *Transformer) processSession(
 						slog.ErrorContext(ctx, "doubao: end ASR error", "error", err)
 						return doubaoRealtimeRecoverable("end ASR", err)
 					}
+					pttASR.sent(generation, pttASRFinalizationTimeout, closeSession)
+					slog.InfoContext(ctx, "doubao: sent EndASR", "stream_id", streamID, "upstream_session_id", session.SessionID(), "event", 400)
 				}
 			} else if !inputAudioEnded && t.mode != ModeText {
 				slog.InfoContext(ctx, "doubao: received realtime EOS, closing local audio input", "stream_id", streamID, "audioSent", audioSent)

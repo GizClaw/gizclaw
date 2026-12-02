@@ -101,7 +101,7 @@ func (p *pttWireProvider) serve(w http.ResponseWriter, r *http.Request) {
 			if !send(451, asr) {
 				return
 			}
-			if turn == 2 && (p.fault == "missing459" || p.fault == "closeEventAttempt") {
+			if turn == 2 && (p.fault == "missing459" || p.fault == "missing459WithoutRepress" || p.fault == "closeEventAttempt") {
 				p.t.Log("INJECT: permanently omit turn 2 ASREnded and response; later turns return their own 451/459/reply")
 				continue
 			}
@@ -190,7 +190,7 @@ func pttServerFrame(event int, session string, payload []byte) []byte {
 }
 
 func TestPTTWebSocketRecovery(t *testing.T) {
-	for _, fault := range []string{"none", "missing459", "599", "closeEventAttempt", "599TrailingEOS"} {
+	for _, fault := range []string{"none", "missing459", "missing459WithoutRepress", "599", "closeEventAttempt", "599TrailingEOS"} {
 		t.Run(fault, func(t *testing.T) {
 			p := newPTTWireProvider(t, fault)
 			client := speech.NewClient("local-only", speech.WithAPIKey("local-only"), speech.WithWebSocketURL("ws"+strings.TrimPrefix(p.server.URL, "http")))
@@ -247,7 +247,13 @@ func TestPTTWebSocketRecovery(t *testing.T) {
 				}
 				transcript, answer, recorded := "", "", 0
 				finished, textEnded, audioEnded := false, false, false
-				timer := time.NewTimer(500 * time.Millisecond)
+				waitForTimeout := turn == 2 && fault == "missing459WithoutRepress"
+				observation := 500 * time.Millisecond
+				if waitForTimeout {
+					observation = 12 * time.Second
+				}
+				var transcriptFailed, textFailed, audioFailed bool
+				timer := time.NewTimer(observation)
 			observe:
 				for {
 					select {
@@ -257,6 +263,24 @@ func TestPTTWebSocketRecovery(t *testing.T) {
 						}
 						if chunk.Ctrl == nil || chunk.Ctrl.StreamID != id && chunk.Ctrl.SourceStreamID != id {
 							continue
+						}
+						if waitForTimeout && chunk.Ctrl.EndOfStream && chunk.Ctrl.ErrorCode != "" {
+							if chunk.Ctrl.ErrorCode != "ASR_FINALIZATION_TIMEOUT" || !chunk.Ctrl.ErrorRetryable || chunk.Ctrl.Error == "" {
+								t.Fatalf("unexpected error on %s: %+v", id, chunk.Ctrl)
+							}
+							switch chunk.Part.(type) {
+							case genx.Text:
+								if chunk.Role == genx.RoleUser {
+									transcriptFailed = true
+								} else if chunk.Role == genx.RoleModel {
+									textFailed = true
+								}
+							case *genx.Blob:
+								audioFailed = chunk.Role == genx.RoleModel
+							}
+							if transcriptFailed && textFailed && audioFailed {
+								break observe
+							}
 						}
 						if text, ok := chunk.Part.(genx.Text); ok {
 							if chunk.Role == genx.RoleUser {
@@ -286,6 +310,16 @@ func TestPTTWebSocketRecovery(t *testing.T) {
 					}
 				}
 				timer.Stop()
+				if waitForTimeout {
+					if !transcriptFailed || !textFailed || !audioFailed || transcript != "" || answer != "" {
+						t.Fatalf("one press with missing 459 did not terminate with retryable errors: transcript=%t text=%t audio=%t", transcriptFailed, textFailed, audioFailed)
+					}
+					select {
+					case <-p.replacementReady:
+					case <-ctx.Done():
+						t.Fatal("provider session did not reconnect before the next press")
+					}
+				}
 				p.mu.Lock()
 				connections, bytes := p.connections, p.audioBytes
 				p.mu.Unlock()

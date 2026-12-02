@@ -194,7 +194,9 @@ Push-to-Talk 在匹配的 `ASREnded` 到达时，根据当前 turn 累积并 tri
 
 Push-to-Talk 的新 BOS 到达时，如果上一轮已提交 `EndASR` 但尚未收到匹配的 `ASREnded`，transformer 会保留新 BOS，先关闭旧 session 并等待 event receiver 退出，再以 provider loss 的错误终态关闭仍未完成的旧 route，最后由 replacement 消费新 BOS 与音频。等待 receiver 退出期间，已经缓冲的旧 `ASREnded` 仍可正常定稿旧 transcript；已发布的 transcript 保留，未完成的助手 route 以错误结束。旧 receiver 退出前不会开始新轮，因此永久缺失的终止事件不会让后续 ASR 持续按错位 FIFO 配对。
 
-这个保守策略也适用于快速再次按键时仅仅迟到的旧 `ASREnded`，代价是重新握手、默认 100 ms 初始重连退避，以及一条 WARN `provider session lost; reconnecting`。Replacement 继续使用配置的 `DialogID`；未配置时不会继承旧 provider session 的对话上下文。尚未终止的 ASR 在下一次输入边界恢复，不增加无输入时的墙钟超时，也不改变正常回复期间的 PTT interrupt 策略。
+成功发出 `EndASR` 后，适配器开始计时，等待本轮识别结束。[PTT 识别超时实现](https://github.com/GizClaw/gizclaw/blob/main/pkgs/genx/transformers/doubaorealtime/ptt_asr_wait.go) 收到匹配的 `ASREnded` 就停止计时，然后处理 Chat 或 TTS。用户松键等待期间，如果识别超时，设备会收到可重试的 `ASR_FINALIZATION_TIMEOUT`，适配器会主动重连。用户可以重新提问。重连告警记录上游会话 ID 和 GizClaw 发送 `EndASR` 的时间。
+
+如果用户很快再次按键，此时旧 `ASREnded` 仍在途中，适配器仍会替换旧会话。新会话使用配置的 `DialogID` 和现有的重连退避策略。
 
 Push-to-Talk 收到 SDK `DialogCommonError`（599）时，按保守恢复策略结束受影响轮次并替换 session，即使 SDK 只携带 `event.Error` 而没有终止接收流；warning 保留 event、status 与可用的问题/回复标识。Realtime 与 Text 模式保持 SDK 原有的非终止事件策略。599 并不能单独证明真实上游 session 已停止推进。若 provider loss 发生在仍录音的 PTT turn，replacement 在本地丢弃旧录音后缀直到 audio EOS，然后消费同 route 的尾随 control EOS，下一 BOS 才开启新轮；不会重播已经发送的音频。
 

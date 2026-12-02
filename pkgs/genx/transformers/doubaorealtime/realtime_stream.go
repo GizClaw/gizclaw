@@ -496,11 +496,6 @@ type doubaoRealtimePTTTurn struct {
 	completion   *doubaoRealtimePTTCompletion
 }
 
-type doubaoRealtimePTTASRQueue struct {
-	mu          sync.Mutex
-	generations []uint64
-}
-
 type doubaoRealtimeSpokenTransition struct {
 	text       []string
 	openText   bool
@@ -1066,43 +1061,6 @@ func (t *doubaoRealtimePTTTurn) ownsResponse(response *doubaoRealtimePTTResponse
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.active && t.assistantOut == response.output
-}
-
-func (q *doubaoRealtimePTTASRQueue) add(generation uint64) {
-	if q == nil || generation == 0 {
-		return
-	}
-	q.mu.Lock()
-	q.generations = append(q.generations, generation)
-	q.mu.Unlock()
-}
-
-func (q *doubaoRealtimePTTASRQueue) peek(fallback uint64) uint64 {
-	if q == nil {
-		return fallback
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.generations) == 0 {
-		return fallback
-	}
-	return q.generations[0]
-}
-
-func (q *doubaoRealtimePTTASRQueue) take() (uint64, bool) {
-	if q == nil {
-		return 0, false
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.generations) == 0 {
-		return 0, false
-	}
-	generation := q.generations[0]
-	copy(q.generations, q.generations[1:])
-	q.generations[len(q.generations)-1] = 0
-	q.generations = q.generations[:len(q.generations)-1]
-	return generation, true
 }
 
 func (t *doubaoRealtimePTTTurn) discardResponse(response *doubaoRealtimePTTResponse) (streamID string, active, committed bool) {
