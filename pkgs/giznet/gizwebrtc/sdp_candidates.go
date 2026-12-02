@@ -3,6 +3,7 @@ package gizwebrtc
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -10,16 +11,30 @@ import (
 	"github.com/pion/sdp/v3"
 )
 
-func rewriteSDPHostCandidates(rawSDP, publicUDPAddr, publicTCPAddr string) (string, error) {
-	udpHost, udpPort, hasUDP, err := parsePublicICEAddr(publicUDPAddr)
-	if err != nil {
-		return "", err
+func rewriteSDPHostCandidates(rawSDP, publicUDPAddr, publicTCPAddr, publicUDPAddrIPv6 string) (string, error) {
+	addrs := make(map[ice.NetworkType]netip.AddrPort)
+	for _, endpoint := range []struct {
+		addr       string
+		ipv4, ipv6 ice.NetworkType
+	}{
+		{publicUDPAddr, ice.NetworkTypeUDP4, ice.NetworkTypeUDP6},
+		{publicTCPAddr, ice.NetworkTypeTCP4, ice.NetworkTypeTCP6},
+		{publicUDPAddrIPv6, ice.NetworkTypeUDP4, ice.NetworkTypeUDP6},
+	} {
+		addr, err := parsePublicICEAddr(endpoint.addr)
+		if err != nil {
+			return "", err
+		}
+		if !addr.IsValid() {
+			continue
+		}
+		network := endpoint.ipv6
+		if addr.Addr().Is4() {
+			network = endpoint.ipv4
+		}
+		addrs[network] = addr
 	}
-	tcpHost, tcpPort, hasTCP, err := parsePublicICEAddr(publicTCPAddr)
-	if err != nil {
-		return "", err
-	}
-	if !hasUDP && !hasTCP {
+	if len(addrs) == 0 {
 		return rawSDP, nil
 	}
 
@@ -28,27 +43,13 @@ func rewriteSDPHostCandidates(rawSDP, publicUDPAddr, publicTCPAddr string) (stri
 		return "", fmt.Errorf("gizwebrtc: parse answer sdp for public ICE endpoint: %w", err)
 	}
 
-	changed, err := rewriteCandidateAttributes(desc.Attributes, publicICECandidateAddrs{
-		udpHost: udpHost,
-		udpPort: udpPort,
-		hasUDP:  hasUDP,
-		tcpHost: tcpHost,
-		tcpPort: tcpPort,
-		hasTCP:  hasTCP,
-	})
+	changed, err := rewriteCandidateAttributes(desc.Attributes, addrs)
 	if err != nil {
 		return "", err
 	}
 	desc.Attributes = changed
 	for _, media := range desc.MediaDescriptions {
-		attrs, err := rewriteCandidateAttributes(media.Attributes, publicICECandidateAddrs{
-			udpHost: udpHost,
-			udpPort: udpPort,
-			hasUDP:  hasUDP,
-			tcpHost: tcpHost,
-			tcpPort: tcpPort,
-			hasTCP:  hasTCP,
-		})
+		attrs, err := rewriteCandidateAttributes(media.Attributes, addrs)
 		if err != nil {
 			return "", err
 		}
@@ -62,41 +63,30 @@ func rewriteSDPHostCandidates(rawSDP, publicUDPAddr, publicTCPAddr string) (stri
 	return string(out), nil
 }
 
-type publicICECandidateAddrs struct {
-	udpHost string
-	udpPort string
-	hasUDP  bool
-	tcpHost string
-	tcpPort string
-	hasTCP  bool
-}
-
-func rewriteSDPUDPHostCandidates(rawSDP, publicAddr string) (string, error) {
-	return rewriteSDPHostCandidates(rawSDP, publicAddr, "")
-}
-
-func parsePublicICEAddr(addr string) (host string, port string, ok bool, err error) {
-	if strings.TrimSpace(addr) == "" {
-		return "", "", false, nil
+func parsePublicICEAddr(addr string) (netip.AddrPort, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return netip.AddrPort{}, nil
 	}
-	host, port, err = net.SplitHostPort(strings.TrimSpace(addr))
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", "", false, fmt.Errorf("gizwebrtc: invalid public ICE address: %w", err)
+		return netip.AddrPort{}, fmt.Errorf("gizwebrtc: invalid public ICE address: %w", err)
 	}
 	if strings.TrimSpace(host) == "" {
-		return "", "", false, fmt.Errorf("gizwebrtc: public ICE address host is empty")
+		return netip.AddrPort{}, fmt.Errorf("gizwebrtc: public ICE address host is empty")
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || ip.IsUnspecified() {
-		return "", "", false, nil
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.IsUnspecified() || ip.Zone() != "" {
+		return netip.AddrPort{}, nil
 	}
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return "", "", false, fmt.Errorf("gizwebrtc: public ICE address port is invalid: %w", err)
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("gizwebrtc: public ICE address port is invalid: %w", err)
 	}
-	return host, port, true, nil
+	return netip.AddrPortFrom(ip.Unmap(), uint16(portNumber)), nil
 }
 
-func rewriteCandidateAttributes(attrs []sdp.Attribute, addrs publicICECandidateAddrs) ([]sdp.Attribute, error) {
+func rewriteCandidateAttributes(attrs []sdp.Attribute, addrs map[ice.NetworkType]netip.AddrPort) ([]sdp.Attribute, error) {
 	out := make([]sdp.Attribute, len(attrs))
 	copy(out, attrs)
 	for i := range out {
@@ -114,7 +104,7 @@ func rewriteCandidateAttributes(attrs []sdp.Attribute, addrs publicICECandidateA
 	return out, nil
 }
 
-func rewriteHostCandidate(value string, addrs publicICECandidateAddrs) (string, bool, error) {
+func rewriteHostCandidate(value string, addrs map[ice.NetworkType]netip.AddrPort) (string, bool, error) {
 	candidate, err := ice.UnmarshalCandidate(value)
 	if err != nil {
 		return "", false, fmt.Errorf("gizwebrtc: parse answer ICE candidate: %w", err)
@@ -122,20 +112,8 @@ func rewriteHostCandidate(value string, addrs publicICECandidateAddrs) (string, 
 	if candidate.Type() != ice.CandidateTypeHost {
 		return value, false, nil
 	}
-	host := ""
-	port := ""
-	switch candidate.NetworkType() {
-	case ice.NetworkTypeUDP4, ice.NetworkTypeUDP6:
-		if !addrs.hasUDP {
-			return value, false, nil
-		}
-		host, port = addrs.udpHost, addrs.udpPort
-	case ice.NetworkTypeTCP4, ice.NetworkTypeTCP6:
-		if !addrs.hasTCP {
-			return value, false, nil
-		}
-		host, port = addrs.tcpHost, addrs.tcpPort
-	default:
+	endpoint, ok := addrs[candidate.NetworkType()]
+	if !ok {
 		return value, false, nil
 	}
 
@@ -143,7 +121,7 @@ func rewriteHostCandidate(value string, addrs publicICECandidateAddrs) (string, 
 	if len(fields) < 6 {
 		return "", false, fmt.Errorf("gizwebrtc: malformed answer ICE candidate %q", value)
 	}
-	fields[4] = host
-	fields[5] = port
+	fields[4] = endpoint.Addr().String()
+	fields[5] = strconv.Itoa(int(endpoint.Port()))
 	return strings.Join(fields, " "), true, nil
 }

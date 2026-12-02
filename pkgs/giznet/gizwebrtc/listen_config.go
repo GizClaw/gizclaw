@@ -62,6 +62,11 @@ type ListenConfig struct {
 	// candidates when the server is behind a mapped or externally-routable
 	// endpoint.
 	PublicICEUDPAddr string
+	// ICEUDPAddrIPv6 adds a UDP socket bound to a concrete IPv6 address.
+	// When set, ICEUDPAddr (or ICEAddr) is bound as IPv4 only.
+	ICEUDPAddrIPv6 string
+	// PublicICEUDPAddrIPv6 rewrites IPv6 UDP host candidates in the answer.
+	PublicICEUDPAddrIPv6 string
 	// ICETCPAddr is the TCP bind address used for the shared WebRTC ICE mux.
 	// If set, it takes precedence over ICEAddr for TCP.
 	ICETCPAddr string
@@ -186,28 +191,21 @@ func newPionAPIsWithICEUDPBuffers(
 		return nil, nil, nil, fmt.Errorf("gizwebrtc: ICETCPListener conflicts with ICEAddr or ICETCPAddr")
 	}
 	var networkTypes []webrtc.NetworkType
-	if udpAddr != "" {
-		if isLoopbackICEAddr(udpAddr) {
-			settingEngine.SetIncludeLoopbackCandidate(true)
-		}
-		logger := logging.NewDefaultLoggerFactory().NewLogger("gizwebrtc")
-		udpConn, err := net.ListenPacket("udp", udpAddr)
+	udpAddrIPv6 := ""
+	if c != nil {
+		udpAddrIPv6 = c.ICEUDPAddrIPv6
+	}
+	if udpAddr != "" || udpAddrIPv6 != "" {
+		udpMux, udpNetworks, err := newICEUDPMux(udpAddr, udpAddrIPv6, iceUDPReadBufferSize, iceUDPWriteBufferSize)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("gizwebrtc: listen ICE UDP: %w", err)
-		}
-		bufferedConn, ok := udpConn.(iceUDPBufferSetter)
-		if !ok {
-			_ = udpConn.Close()
-			return nil, nil, nil, fmt.Errorf("gizwebrtc: ICE UDP socket does not support buffer sizing")
-		}
-		if err := configureICEUDPBuffers(bufferedConn, iceUDPReadBufferSize, iceUDPWriteBufferSize); err != nil {
-			_ = udpConn.Close()
 			return nil, nil, nil, err
 		}
-		udpMux := webrtc.NewICEUDPMux(logger, udpConn)
 		closers = append(closers, udpMux.Close)
 		settingEngine.SetICEUDPMux(udpMux)
-		networkTypes = append(networkTypes, webrtc.NetworkTypeUDP4)
+		networkTypes = append(networkTypes, udpNetworks...)
+		if isLoopbackICEAddr(udpAddr) || isLoopbackICEAddr(udpAddrIPv6) {
+			settingEngine.SetIncludeLoopbackCandidate(true)
+		}
 	}
 
 	if tcpAddr != "" || (c != nil && c.ICETCPListener != nil) {
@@ -263,6 +261,66 @@ func newPionAPIsWithICEUDPBuffers(
 		)
 	}
 	return api, gatewaySCTPAPI, closers, nil
+}
+
+func newICEUDPMux(addr, addrIPv6 string, readSize, writeSize int) (ice.UDPMux, []webrtc.NetworkType, error) {
+	if addrIPv6 != "" {
+		host, _, err := net.SplitHostPort(addrIPv6)
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil || ip.To4() != nil || ip.IsUnspecified() {
+			return nil, nil, fmt.Errorf("gizwebrtc: ICE IPv6 bind must use a concrete IPv6 address: %q", addrIPv6)
+		}
+		ipv6Socket, err := listenICEUDP("udp6", addrIPv6, readSize, writeSize)
+		if err != nil {
+			return nil, nil, err
+		}
+		if addr == "" {
+			return ipv6Socket, []webrtc.NetworkType{webrtc.NetworkTypeUDP6}, nil
+		}
+		ipv4Socket, err := listenICEUDP("udp4", addr, readSize, writeSize)
+		if err != nil {
+			_ = ipv6Socket.Close()
+			return nil, nil, err
+		}
+		return ice.NewMultiUDPMuxDefault(ipv4Socket, ipv6Socket), []webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6}, nil
+	}
+
+	host, _, _ := net.SplitHostPort(addr)
+	network := "udp"
+	if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+		network = "udp4"
+	}
+	mux, err := listenICEUDP(network, addr, readSize, writeSize)
+	if err != nil {
+		return nil, nil, err
+	}
+	local := mux.LocalAddr().(*net.UDPAddr)
+	if local.IP.To4() != nil {
+		return mux, []webrtc.NetworkType{webrtc.NetworkTypeUDP4}, nil
+	}
+	if local.IP.IsUnspecified() {
+		return mux, []webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6}, nil
+	}
+	return mux, []webrtc.NetworkType{webrtc.NetworkTypeUDP6}, nil
+}
+
+func listenICEUDP(network, addr string, readSize, writeSize int) (*ice.UDPMuxDefault, error) {
+	bind, err := net.ResolveUDPAddr(network, addr)
+	if err != nil {
+		return nil, fmt.Errorf("gizwebrtc: resolve ICE UDP bind: %w", err)
+	}
+	socket, err := net.ListenUDP(network, bind)
+	if err != nil {
+		return nil, fmt.Errorf("gizwebrtc: listen ICE UDP: %w", err)
+	}
+	if err := configureICEUDPBuffers(socket, readSize, writeSize); err != nil {
+		_ = socket.Close()
+		return nil, err
+	}
+	return ice.NewUDPMuxDefault(ice.UDPMuxParams{
+		Logger:  logging.NewDefaultLoggerFactory().NewLogger("gizwebrtc"),
+		UDPConn: socket,
+	}), nil
 }
 
 func configureICEUDPBuffers(conn iceUDPBufferSetter, readSize int, writeSize int) error {

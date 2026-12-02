@@ -38,6 +38,8 @@ identity:
 webrtc:
   listen: 127.0.0.1:9821
   endpoint: edge.example.com:9821
+  listen-ipv6: "[2001:db8::10]:9821"
+  endpoint-ipv6: "[2001:db8::20]:9821"
 upstreams:
   - endpoint: server-a.example.com:9820
     public-key: `+upstreamKey.Public.String()+`
@@ -63,6 +65,9 @@ metrics:
 	if cfg.WebRTC.Endpoint != "edge.example.com:9821" {
 		t.Fatalf("Endpoint = %q", cfg.WebRTC.Endpoint)
 	}
+	if cfg.WebRTC.ListenIPv6 != "[2001:db8::10]:9821" || cfg.WebRTC.EndpointIPv6 != "[2001:db8::20]:9821" {
+		t.Fatalf("IPv6 tuples = %q, %q", cfg.WebRTC.ListenIPv6, cfg.WebRTC.EndpointIPv6)
+	}
 	if len(cfg.Upstreams) != 1 || cfg.Upstreams[0].Endpoint != "server-a.example.com:9820" {
 		t.Fatalf("Upstreams = %+v", cfg.Upstreams)
 	}
@@ -72,6 +77,38 @@ metrics:
 	if cfg.Metrics.RemoteWriteURL != "https://prometheus.example.test/api/v1/write" ||
 		cfg.Metrics.QueryURL != "https://prometheus.example.test" || cfg.Metrics.BearerToken != "test-token" {
 		t.Fatalf("Metrics = %#v", cfg.Metrics)
+	}
+}
+
+func TestWebRTCConfigValidateIPv6(t *testing.T) {
+	defaultConfig := WebRTCConfig{Listen: "0.0.0.0:9821", Endpoint: "192.0.2.20:9821"}
+	validConfig := defaultConfig
+	validConfig.ListenIPv6 = "[2001:db8::10]:9821"
+	validConfig.EndpointIPv6 = "[2001:db8::20]:9821"
+	if err := defaultConfig.validateIPv6(); err != nil {
+		t.Fatal(err)
+	}
+	if err := validConfig.validateIPv6(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, listen, endpoint, wantField string
+	}{
+		{"missing bind", "", validConfig.EndpointIPv6, "listen-ipv6"},
+		{"missing endpoint", validConfig.ListenIPv6, "", "endpoint-ipv6"},
+		{"wildcard bind", "[::]:9821", validConfig.EndpointIPv6, "listen-ipv6"},
+		{"IPv4 endpoint", validConfig.ListenIPv6, "192.0.2.20:9821", "endpoint-ipv6"},
+		{"scoped endpoint", validConfig.ListenIPv6, "[fe80::1%eth1]:9821", "endpoint-ipv6"},
+		{"invalid port", validConfig.ListenIPv6, "[2001:db8::20]:0", "endpoint-ipv6"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := defaultConfig
+			cfg.ListenIPv6 = test.listen
+			cfg.EndpointIPv6 = test.endpoint
+			if err := cfg.validateIPv6(); err == nil || !strings.Contains(err.Error(), "webrtc."+test.wantField) {
+				t.Fatalf("validateIPv6() = %v, want error for %s", err, test.wantField)
+			}
+		})
 	}
 }
 

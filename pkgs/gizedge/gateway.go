@@ -108,6 +108,8 @@ func newGateway(
 		MetricsPeerKind:              func(giznet.PublicKey) string { return "device" },
 		ICEUDPAddr:                   cfg.WebRTC.Listen,
 		PublicICEUDPAddr:             publicGatewayICEAddr(cfg.WebRTC.Endpoint),
+		ICEUDPAddrIPv6:               cfg.WebRTC.ListenIPv6,
+		PublicICEUDPAddrIPv6:         cfg.WebRTC.EndpointIPv6,
 		ICELite:                      true,
 		SecurityPolicy:               gatewayClientSecurityPolicy{},
 		AggregateServices:            true,

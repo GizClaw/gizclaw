@@ -45,8 +45,10 @@ type Config struct {
 
 // WebRTCConfig defines the Edge WebRTC transport bind and published tuples.
 type WebRTCConfig struct {
-	Listen   string `yaml:"listen"`
-	Endpoint string `yaml:"endpoint"`
+	Listen       string `yaml:"listen"`
+	Endpoint     string `yaml:"endpoint"`
+	ListenIPv6   string `yaml:"listen-ipv6"`
+	EndpointIPv6 string `yaml:"endpoint-ipv6"`
 }
 
 type IdentityConfig struct {
@@ -415,6 +417,9 @@ func (cfg Config) validate() error {
 	if _, _, err := netSplitNumericHostPort("webrtc.endpoint", cfg.WebRTC.Endpoint); err != nil {
 		return err
 	}
+	if err := cfg.WebRTC.validateIPv6(); err != nil {
+		return err
+	}
 	httpListeners := cfg.HTTP.Listeners
 	if len(httpListeners) == 0 {
 		return fmt.Errorf("edge: http.listeners is required")
@@ -475,6 +480,35 @@ func (cfg Config) validate() error {
 	}
 	if err := cfg.validateSystemLog(); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (cfg WebRTCConfig) validateIPv6() error {
+	if cfg.ListenIPv6 == "" && cfg.EndpointIPv6 == "" {
+		return nil
+	}
+	for _, tuple := range []struct{ field, value string }{
+		{"webrtc.listen-ipv6", cfg.ListenIPv6},
+		{"webrtc.endpoint-ipv6", cfg.EndpointIPv6},
+	} {
+		host, _, err := netSplitNumericHostPort(tuple.field, tuple.value)
+		if err != nil {
+			return err
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || ip.To4() != nil || (!ip.IsGlobalUnicast() && !ip.IsLoopback()) {
+			return fmt.Errorf("edge: %s must use a concrete unicast IPv6 address", tuple.field)
+		}
+	}
+	for _, tuple := range []struct{ field, value string }{
+		{"webrtc.listen", cfg.Listen},
+		{"webrtc.endpoint", cfg.Endpoint},
+	} {
+		host, _, _ := net.SplitHostPort(tuple.value)
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			return fmt.Errorf("edge: %s must not use an IPv6 address with webrtc.listen-ipv6", tuple.field)
+		}
 	}
 	return nil
 }
