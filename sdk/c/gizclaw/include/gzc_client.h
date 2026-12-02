@@ -5,6 +5,7 @@
 #include "gzc_rpc_frame.h"
 #include "gzc_signaling.h"
 #include "gzc_webrtc.h"
+#include "payload/mhs_v0.pb.h"
 #include "payload/tool.pb.h"
 
 #ifdef __cplusplus
@@ -95,6 +96,13 @@ typedef struct {
   void *userdata;
 } gzc_tool_handler_t;
 
+typedef struct {
+  const char *id;
+  gizclaw_rpc_v1_ClientHwd hwd;
+  const char *const *write_fields;
+  size_t write_field_count;
+} gzc_mhs_capability_t;
+
 /* Maximum live server-created ServicePeerRPC exchanges per client. */
 #define GZC_RPC_MAX_INBOUND_CHANNELS 4u
 /* Balance embedded buffering with fewer native DataChannel messages. */
@@ -158,6 +166,19 @@ gzc_rtc_channel_t *gzc_client_rpc_provider_channel(gzc_client_t *client);
 
 int gzc_client_create(const gzc_client_config_t *config, gzc_client_t **out_client);
 int gzc_client_set_peer_add_ice_server(gzc_client_t *client, gzc_peer_add_ice_server_fn fn);
+/*
+ * Registers the concrete display, LED, and speaker MHS instances served by
+ * the configured read provider. The optional field must be brightness_percent
+ * for display or LED, or volume_percent for speaker, and requires a write
+ * provider. An empty field list declares a read-only instance. Supply unique,
+ * NUL-terminated instance IDs of up to 64 bytes, starting with a lowercase
+ * letter and using lowercase letters and digits in dot- or hyphen-separated
+ * segments. The SDK copies the encoded capabilities during the call.
+ * Call on the client owner before connecting. A zero count clears the list.
+ * On error the previous registration remains in effect.
+ */
+int gzc_client_set_mhs_capabilities(
+    gzc_client_t *client, const gzc_mhs_capability_t *capabilities, size_t count);
 /*
  * Replaces the bounded Opus receive ring before connect. The SDK allocates
  * capacity fixed-size packet slots once through the configured platform

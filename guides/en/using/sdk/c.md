@@ -55,4 +55,6 @@ When an inbound RPC caller closes its channel, a late reply that returns `GZC_ER
 
 ### MHS v0 HWDs
 
-`gzc_rpc.h` exports `payload/mhs_v0.pb.h`. A device provider handles `RPC_METHOD_CLIENT_MHS_V0_READ/WRITE` (133/134): decode the outer instance `id` and `ClientHwd`, then decode or encode the HWD-specific inner protobuf payload. Wifi, ble, modem, battery and mic provide read only; display, led and speaker provide read/write. `client.rpc.methods.list` includes only installed RPC handlers. Response bytes remain borrowed until the respond callback returns. See the [provider contract](/en/developing/api/proto/rpc/client-provided-to-server) for errors and instance rules.
+`gzc_rpc.h` exports `payload/mhs_v0.pb.h`. The configured `mhs_read` and `mhs_write` providers handle `RPC_METHOD_CLIENT_MHS_V0_READ/WRITE` (133/134). Decode the outer instance `id` and `ClientHwd`, then decode or encode the HWD-specific inner Protobuf payload. Response bytes remain borrowed until the respond callback returns. See the [provider contract](/en/developing/api/proto/rpc/client-provided-to-server) for errors and instance rules.
+
+Before connecting, use `gzc_client_set_mhs_capabilities()` to add the target's actual display, LED, and speaker instances to `client.rpc.methods.list`. Register `brightness_percent` for a writable display or LED and `volume_percent` for a writable speaker. Use an empty field list for a read-only instance. The SDK copies the registration. Chat availability also depends on the device's RuntimeProfile and workflow tool configuration.
