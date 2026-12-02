@@ -3386,6 +3386,10 @@ type fakeTransformerSession struct {
 	eventPauseOnce    sync.Once
 }
 
+func (*fakeTransformerSession) SessionID() string {
+	return "test-session"
+}
+
 func (s *fakeTransformerSession) SendAudio(ctx context.Context, audio []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
