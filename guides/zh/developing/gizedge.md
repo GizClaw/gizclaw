@@ -107,7 +107,11 @@ Edge workspace 配置描述当前节点运行所需的基础信息：
 TCP 与 UDP socket：第一个 TCP listener 承载 public HTTP 与 signaling，启用 gateway 时 UDP 承载 ICE、
 DTLS、SCTP 与 DataChannel。`webrtc.endpoint` 是外部可达的 ICE UDP tuple，并通过顶层
 `/server-info.endpoint` 发布；当 host 是具体 literal IP 时，gateway 还会把
-answer SDP 的 UDP host candidate 改写为完全相同的 host 和 port。Hostname 或 unspecified
+answer SDP 中同一地址族的 UDP host candidate 改写为该 host 和 port。
+同时设置 `webrtc.listen-ipv6` 和 `webrtc.endpoint-ipv6` 后，Edge 会增加独立的 IPv6 UDP
+监听并在 SDP 中通告对应公网地址，现有 IPv4 候选继续保留。填写带方括号的地址，例如
+`[2001:db8::10]:9821`，并放行对应端口的 UDP 入站。顶层 `/server-info.endpoint`
+继续使用 `webrtc.endpoint`。Hostname 或 unspecified
 address 不触发 DNS lookup，也不会伪造 public candidate。额外的 HTTP listener 只增加 TCP
 HTTP/HTTPS 入口，不发布 ICE candidate，也不创建 UDP socket。
 `/server-info.transport.endpoint` 保留本次请求的协议以及 Host 中的域名和端口：

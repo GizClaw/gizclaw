@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,80 @@ type allowAllPolicy struct{}
 func (allowAllPolicy) AllowPeer(context.Context, giznet.PeerAdmission) bool { return true }
 func (allowAllPolicy) AllowService(giznet.PublicKey, uint64) bool {
 	return true
+}
+
+func TestDialDataChannelOverIPv6(t *testing.T) {
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localIPv6 netip.Addr
+	for _, address := range addresses {
+		prefix, err := netip.ParsePrefix(address.String())
+		if err == nil && prefix.Addr().Is6() && prefix.Addr().IsGlobalUnicast() {
+			localIPv6 = prefix.Addr()
+			break
+		}
+	}
+	if !localIPv6.IsValid() {
+		t.Skip("no local unicast IPv6 address")
+	}
+	serverKey, err := giznet.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKey, err := giznet.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverListener, err := (&ListenConfig{
+		ICEUDPAddrIPv6: net.JoinHostPort(localIPv6.String(), "0"),
+		SecurityPolicy: allowAllPolicy{},
+		ICELite:        true,
+	}).Listen(serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverListener.Close()
+
+	signaling := httptest.NewUnstartedServer(serverListener.SignalingHandler())
+	if err := signaling.Listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	signaling.Listener, err = net.Listen("tcp6", net.JoinHostPort(localIPv6.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaling.Start()
+	defer signaling.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var selected *ICECandidatePairObservation
+	clientListener, clientConn, err := Dial(ctx, clientKey, serverKey.Public, DialConfig{
+		SignalingURL:   signaling.URL + SignalingPath,
+		SecurityPolicy: allowAllPolicy{},
+		OnTiming:       func(timing DialTiming) { selected = timing.SelectedCandidatePair },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientListener.Close()
+	defer clientConn.Close()
+	if selected == nil || selected.Local.AddressFamily != "ipv6" || selected.Remote.AddressFamily != "ipv6" {
+		t.Fatalf("selected ICE pair = %+v, want IPv6 on both ends", selected)
+	}
+
+	serverConn := acceptConn(t, serverListener)
+	defer serverConn.Close()
+	payload := []byte("ipv6")
+	if _, err := clientConn.Write(0x42, payload); err != nil {
+		t.Fatal(err)
+	}
+	protocol, received := readDirectPacketWithTimeout(t, serverConn)
+	if protocol != 0x42 || !bytes.Equal(received, payload) {
+		t.Fatalf("server received protocol %d and payload %q", protocol, received)
+	}
 }
 
 func TestDialSignalingPacketAndServiceStream(t *testing.T) {

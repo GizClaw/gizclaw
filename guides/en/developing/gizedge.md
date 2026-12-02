@@ -97,8 +97,13 @@ HTTP and signaling, while UDP carries ICE, DTLS, SCTP, and DataChannels when
 gateway mode is enabled. `webrtc.endpoint` is the externally reachable ICE UDP
 tuple published in the top-level `/server-info.endpoint`. When its host
 is a concrete literal IP, the gateway also rewrites answer-SDP UDP host
-candidates to that exact host and port. A hostname or unspecified address does
-not trigger DNS lookup or fabricate a public candidate. Additional HTTP
+candidates of the same address family to that host and port. Set both
+`webrtc.listen-ipv6` and `webrtc.endpoint-ipv6` to enable a separate IPv6 UDP
+listener and advertise its public tuple alongside the existing IPv4 tuple.
+Use bracketed literals such as `[2001:db8::10]:9821` and allow inbound UDP to
+the chosen port. The IPv6 tuple is carried by SDP. The top-level
+`/server-info.endpoint` uses `webrtc.endpoint`. A hostname or unspecified
+address does not trigger DNS lookup or fabricate a public candidate. Additional HTTP
 listeners add TCP HTTP/HTTPS ingress only; they publish no ICE candidate and
 open no UDP socket. `/server-info.transport.endpoint` preserves the request
 scheme and its Host, including the port: HTTP stays HTTP, TLS stays HTTPS,

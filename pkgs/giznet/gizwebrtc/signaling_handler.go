@@ -237,7 +237,7 @@ func (l *Listener) acceptOffer(
 		return "", nil, timing, fmt.Errorf("gizwebrtc: missing local answer")
 	}
 	started = time.Now()
-	answerSDP, err := rewriteSDPHostCandidates(pc.LocalDescription().SDP, l.cfg.PublicICEUDPAddr, l.cfg.PublicICETCPAddr)
+	answerSDP, err := rewriteSDPHostCandidates(pc.LocalDescription().SDP, l.cfg.PublicICEUDPAddr, l.cfg.PublicICETCPAddr, l.cfg.PublicICEUDPAddrIPv6)
 	timing.rewriteSDP = time.Since(started)
 	if err != nil {
 		_ = conn.Close()

@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	dialICEUDPAddr            = "0.0.0.0:0"
+	dialICEUDPAddr            = ":0"
 	dialICEUDPReadBufferSize  = 256 * 1024
 	dialICEUDPWriteBufferSize = 256 * 1024
 	// Pion sends 25 binding requests over about five seconds. One additional
