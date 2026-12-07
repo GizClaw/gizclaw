@@ -3827,6 +3827,9 @@ type EinoChatModelNode struct {
 	StructuredOutput *EinoStructuredOutput `json:"structured_output,omitempty"`
 	Temperature      *float32              `json:"temperature,omitempty"`
 
+	// ToolStartNotice Publish one configured sentence concurrently with each matching tool invocation. The node must publish a text output.
+	ToolStartNotice *EinoToolStartNotice `json:"tool_start_notice,omitempty"`
+
 	// ToolWaitNotice Publish one configured sentence while a matching tool call remains pending. The node must publish a text output.
 	ToolWaitNotice *EinoToolWaitNotice   `json:"tool_wait_notice,omitempty"`
 	Type           EinoChatModelNodeType `json:"type"`
@@ -4114,6 +4117,12 @@ type EinoSubgraphNode struct {
 
 // EinoSubgraphNodeType defines model for EinoSubgraphNode.Type.
 type EinoSubgraphNodeType string
+
+// EinoToolStartNotice Publish one configured sentence concurrently with each matching tool invocation. The node must publish a text output.
+type EinoToolStartNotice struct {
+	Messages  []string `json:"messages"`
+	ToolAlias string   `json:"tool_alias"`
+}
 
 // EinoToolWaitNotice Publish one configured sentence while a matching tool call remains pending. The node must publish a text output.
 type EinoToolWaitNotice struct {

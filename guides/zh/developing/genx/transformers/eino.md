@@ -69,6 +69,8 @@ ChatModel 调用解析后的 Eino streaming interface。model node 直接拥有 
 
 `scope` 默认为 `call`，只计时首次匹配的那次工具调用。设为 `turn` 时，计时从首次匹配的工具调用开始，跨越之后的模型轮次和其他工具调用，直到该节点发布回复文本、返回或本轮取消。这样一次快速搜索之后仍需较长工具链的回合也能得到提示。提示与回复文本串行发布：要么整句先于回复输出，要么不输出。匹配调用之前已发布回复文本时不再提示。每轮最多一句。
 
+需要在工具启动时立即确认请求，可以在同一节点配置 `tool_start_notice`。例如将 `tool_alias` 设为 `web.search`、`messages` 设为 `["让我来搜一下。", "稍等哦，我这就帮你查。"]`。每次开始执行匹配调用时，提示和工具并发运行。即使工具立即返回，提示文本也先于模型接下来的回复发布。该提示使用普通 `text/plain` 输出，语音工作流沿用已有 TTS。`tool_start_notice` 和 `tool_wait_notice` 可以同时配置在不同工具上。立即提示会结束本轮仍在等待的 `turn` 模式计时。
+
 宿主可同时配置 `Config.VerifyToolResponse` callback，接收真实 `genx.ToolConversation`
 快照和最终回复草稿。返回空反馈接受回复；非空反馈让原生模型最多纠正两次，不由
 Transformer 生成工具名或参数。此配置要求 `ToolInvoker`，并暂存整个回复文本：中间

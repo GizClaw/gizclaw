@@ -42,8 +42,16 @@ type ChatModelNode struct {
 	MaxTokens        *int
 	StructuredOutput *StructuredOutput
 	ToolWaitNotice   *ToolWaitNotice
+	ToolStartNotice  *ToolStartNotice
 	// DiscardResponse sends a bounded background request with no tools or graph output.
 	DiscardResponse bool
+}
+
+// ToolStartNotice publishes one configured sentence in parallel with each
+// matching tool invocation.
+type ToolStartNotice struct {
+	ToolAlias string
+	Messages  []string
 }
 
 // ToolWaitNotice publishes a configured sentence while a matching tool call,

@@ -295,10 +295,24 @@
               "max_tokens": { "type": "integer", "minimum": 1 },
               "discard_response": { "type": "boolean", "description": "Run a tool-free background request for this node and drain its response. A discard node has no outputs or structured_output. Its provider cannot affect the turn or invoke tools." },
               "structured_output": { "$ref": "#/components/schemas/EinoStructuredOutput" },
-              "tool_wait_notice": { "$ref": "#/components/schemas/EinoToolWaitNotice" }
+              "tool_wait_notice": { "$ref": "#/components/schemas/EinoToolWaitNotice" },
+              "tool_start_notice": { "$ref": "#/components/schemas/EinoToolStartNotice" }
             }
           }
         ]
+      },
+      "EinoToolStartNotice": {
+        "type": "object",
+        "description": "Publish one configured sentence concurrently with each matching tool invocation. The node must publish a text output.",
+        "required": ["tool_alias", "messages"],
+        "additionalProperties": false,
+        "properties": {
+          "tool_alias": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "messages": {
+            "type": "array", "minItems": 1, "maxItems": 8,
+            "items": { "type": "string", "minLength": 1, "maxLength": 80 }
+          }
+        }
       },
       "EinoToolWaitNotice": {
         "type": "object",

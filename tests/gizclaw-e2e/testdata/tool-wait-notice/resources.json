@@ -309,6 +309,118 @@
       },
       {
         "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Workflow",
+        "metadata": {
+          "id": "tool-start-notice-web"
+        },
+        "spec": {
+          "driver": "eino",
+          "eino": {
+            "graph": {
+              "name": "tool-start-notice-web",
+              "compile": {
+                "node_trigger_mode": "any_predecessor"
+              },
+              "state": {
+                "fields": [
+                  {
+                    "name": "messages",
+                    "type": "messages",
+                    "merge": "replace"
+                  },
+                  {
+                    "name": "answer",
+                    "type": "string",
+                    "merge": "replace"
+                  }
+                ]
+              },
+              "nodes": [
+                {
+                  "id": "prompt",
+                  "type": "prompt",
+                  "format": "f_string",
+                  "messages": [
+                    {
+                      "role": "system",
+                      "template": "Use the web search tool to answer the user."
+                    },
+                    {
+                      "placeholder": "history",
+                      "optional": true
+                    }
+                  ],
+                  "inputs": {
+                    "history": {
+                      "from": "input.messages"
+                    }
+                  },
+                  "outputs": {
+                    "messages": "messages"
+                  }
+                },
+                {
+                  "id": "answer",
+                  "type": "chat_model",
+                  "model": "llm",
+                  "max_tokens": 1024,
+                  "inputs": {
+                    "messages": {
+                      "from": "messages"
+                    }
+                  },
+                  "outputs": {
+                    "text": "answer"
+                  },
+                  "tool_wait_notice": {
+                    "tool_alias": "litelink.call_tool.search_catalog",
+                    "delay_ms": 1000,
+                    "messages": [
+                      "我先找找。"
+                    ],
+                    "scope": "turn"
+                  },
+                  "tool_start_notice": {
+                    "tool_alias": "litelink.call_tool.search_web",
+                    "messages": [
+                      "让我来搜一下。"
+                    ]
+                  }
+                }
+              ],
+              "edges": [
+                {
+                  "from": "start",
+                  "to": "prompt"
+                },
+                {
+                  "from": "prompt",
+                  "to": "answer"
+                },
+                {
+                  "from": "answer",
+                  "to": "end"
+                }
+              ],
+              "branches": [],
+              "outputs": [
+                {
+                  "node": "answer",
+                  "field": "answer",
+                  "name": "assistant",
+                  "mime_type": "text/plain",
+                  "primary": true
+                }
+              ]
+            },
+            "voice_adapter": {
+              "default_voice": "speech"
+            }
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
         "kind": "RuntimeProfile",
         "metadata": {
           "id": "tool-wait-notice"
@@ -384,6 +496,26 @@
                 },
                 "zh-CN": {
                   "display_name": "Call notice"
+                }
+              }
+            },
+            "notice-web": {
+              "resource_id": "tool-start-notice-web",
+              "mcp": {
+                "litelink": {
+                  "resources": false,
+                  "tools": [
+                    "search_web",
+                    "search_catalog"
+                  ]
+                }
+              },
+              "i18n": {
+                "en": {
+                  "display_name": "Web search notice"
+                },
+                "zh-CN": {
+                  "display_name": "联网搜索提示"
                 }
               }
             }

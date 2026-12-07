@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,9 +30,10 @@ import (
 const toolWaitNoticeSlowRound = 3 * time.Second
 
 type toolWaitNoticeFixture struct {
-	mu       sync.Mutex
-	rounds   []string
-	searches int
+	mu          sync.Mutex
+	rounds      []string
+	searches    int
+	webSearches atomic.Int32
 }
 
 // Run the committed Giztest with real Server, Edge, WebRTC, Eino, the MCP
@@ -53,6 +55,24 @@ func TestToolWaitNoticeGiztest(t *testing.T) {
 			fixture.searches++
 			fixture.mu.Unlock()
 			return nil, map[string]any{"results": []map[string]string{{"id": "music.bird-wings", "title": args.Q}}}, nil
+		})
+	mcp.AddTool(catalog, &mcp.Tool{Name: "search_web", Description: "Search the web."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, args struct {
+			Q string `json:"q"`
+		}) (*mcp.CallToolResult, any, error) {
+			fixture.webSearches.Add(1)
+			switch args.Q {
+			case "delayed":
+				select {
+				case <-time.After(toolWaitNoticeSlowRound):
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			case "fast":
+			default:
+				return nil, nil, fmt.Errorf("unexpected web query %q", args.Q)
+			}
+			return nil, map[string]string{"result": "web fixture result"}, nil
 		})
 	mcpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return catalog },
 		&mcp.StreamableHTTPOptions{JSONResponse: true, Stateless: true}))
@@ -118,10 +138,10 @@ func TestToolWaitNoticeGiztest(t *testing.T) {
 		rounds, searches := strings.Join(fixture.rounds, ","), fixture.searches
 		fixture.mu.Unlock()
 		// Each turn: one search proposal, one real MCP search, one slow reply round.
-		if rounds != "search,reply,search,reply" || searches != 2 {
-			t.Fatalf("unexpected fixture traffic: rounds=%s searches=%d", rounds, searches)
+		if webSearches := fixture.webSearches.Load(); rounds != "search,reply,search,reply,web,web-reply,web,web-reply" || searches != 2 || webSearches != 2 {
+			t.Fatalf("unexpected fixture traffic: rounds=%s catalog searches=%d web searches=%d", rounds, searches, webSearches)
 		}
-		t.Logf("turn scope published one notice during the slow round; call scope stayed quiet; evidence: %s", directory)
+		t.Logf("wait notices and immediate web search audio verified; evidence: %s", directory)
 	})
 }
 
@@ -135,7 +155,8 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	var request struct {
 		Messages []struct {
-			Role string `json:"role"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 		Tools []struct {
 			Function struct {
@@ -144,41 +165,65 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 			} `json:"function"`
 		} `json:"tools"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&request); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&request); err != nil || len(request.Messages) == 0 {
 		http.Error(w, "invalid model request", http.StatusBadRequest)
 		return
 	}
-	answered := len(request.Messages) > 0 && request.Messages[len(request.Messages)-1].Role == "tool"
+	answered := request.Messages[len(request.Messages)-1].Role == "tool"
+	var mode, name string
+	for _, tool := range request.Tools {
+		if strings.HasPrefix(tool.Function.Description, "search_web from MCP source litelink") {
+			mode, name = "web", tool.Function.Name
+			break
+		}
+		if strings.HasPrefix(tool.Function.Description, "search_catalog from MCP source litelink") {
+			mode, name = "search", tool.Function.Name
+		}
+	}
+	if name == "" {
+		http.Error(w, "no search tool was offered", http.StatusBadRequest)
+		return
+	}
 	var parts []map[string]any
 	if answered {
-		f.record("reply")
-		select {
-		case <-time.After(toolWaitNoticeSlowRound):
-		case <-r.Context().Done():
-			return
+		reply := "查到了。"
+		if mode == "web" {
+			if !strings.Contains(string(request.Messages[len(request.Messages)-1].Content), "web fixture result") {
+				http.Error(w, "missing web tool result", http.StatusBadRequest)
+				return
+			}
+			f.record("web-reply")
+		} else {
+			f.record("reply")
+			select {
+			case <-time.After(toolWaitNoticeSlowRound):
+			case <-r.Context().Done():
+				return
+			}
+			reply = "找到了。"
 		}
 		parts = []map[string]any{
-			{"delta": map[string]any{"role": "assistant", "content": "找到了。"}, "finish_reason": nil},
+			{"delta": map[string]any{"role": "assistant", "content": reply}, "finish_reason": nil},
 			{"delta": map[string]any{}, "finish_reason": "stop"},
 		}
 	} else {
-		// MCP functions reach the model under hashed names; the description
-		// keeps the remote tool name.
-		name := ""
-		for _, tool := range request.Tools {
-			if strings.HasPrefix(tool.Function.Description, "search_catalog from MCP source litelink") {
-				name = tool.Function.Name
+		arguments := `{"q":"小鸟飞飞"}`
+		if mode == "web" {
+			last := string(request.Messages[len(request.Messages)-1].Content)
+			if strings.Contains(last, "delayed web search") {
+				arguments = `{"q":"delayed"}`
+			} else if strings.Contains(last, "fast web search") {
+				arguments = `{"q":"fast"}`
+			} else {
+				http.Error(w, "unexpected web search request", http.StatusBadRequest)
+				return
 			}
 		}
-		if name == "" {
-			http.Error(w, "search_catalog was not offered", http.StatusBadRequest)
-			return
-		}
-		f.record("search")
+		f.record(mode)
 		parts = []map[string]any{
 			{"delta": map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
 				"index": 0, "id": "call-search", "type": "function",
-				"function": map[string]any{"name": name, "arguments": `{"q":"小鸟飞飞"}`},
+				"function": map[string]any{"name": name, "arguments": arguments},
 			}}}, "finish_reason": nil},
 			{"delta": map[string]any{}, "finish_reason": "tool_calls"},
 		}

@@ -11,18 +11,21 @@ import (
 )
 
 func (notice ToolWaitNotice) valid() bool {
-	alias := strings.TrimSpace(notice.ToolAlias)
 	switch notice.Scope {
 	case "", ToolWaitNoticeScopeCall, ToolWaitNoticeScopeTurn:
 	default:
 		return false
 	}
-	if alias == "" || alias != notice.ToolAlias || utf8.RuneCountInString(alias) > 256 ||
-		notice.Delay < 100*time.Millisecond || notice.Delay > 10*time.Second ||
-		len(notice.Messages) < 1 || len(notice.Messages) > 8 {
+	return notice.Delay >= 100*time.Millisecond && notice.Delay <= 10*time.Second &&
+		validToolNotice(notice.ToolAlias, notice.Messages)
+}
+
+func validToolNotice(alias string, messages []string) bool {
+	if alias == "" || alias != strings.TrimSpace(alias) || utf8.RuneCountInString(alias) > 256 ||
+		len(messages) < 1 || len(messages) > 8 {
 		return false
 	}
-	for _, message := range notice.Messages {
+	for _, message := range messages {
 		last, _ := utf8.DecodeLastRuneInString(message)
 		if message != strings.TrimSpace(message) || utf8.RuneCountInString(message) > 80 ||
 			!strings.ContainsRune("。！？!?", last) || strings.ContainsAny(message, "\r\n") {
@@ -125,8 +128,8 @@ func (notice *turnWaitNotice) finish() error {
 	return err
 }
 
-func (chatModel *streamingChatModel) publishWaitNotice(state *runState, textField string, notice *ToolWaitNotice) error {
-	text := notice.Messages[rand.IntN(len(notice.Messages))] + " "
+func (chatModel *streamingChatModel) publishToolNotice(state *runState, textField string, messages []string) error {
+	text := messages[rand.IntN(len(messages))] + " "
 	for _, output := range chatModel.published {
 		if output.Field == textField && output.MIMEType == "text/plain" {
 			if err := state.emit(output, text); err != nil {

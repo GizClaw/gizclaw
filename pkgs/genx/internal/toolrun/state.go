@@ -57,6 +57,12 @@ func New(invoker genx.ToolInvoker, maximum int) *State {
 // Invoke reserves the call ID and budget before invoking the shared
 // ToolInvoker. The provider call ID never crosses the ToolInvoker boundary.
 func (s *State) Invoke(ctx context.Context, call genx.ToolCall) (genx.ToolResult, error) {
+	return s.InvokeWithStart(ctx, call, nil)
+}
+
+// InvokeWithStart optionally starts concurrent work after reserving the call.
+// The returned join function runs after tool invocation, even on failure.
+func (s *State) InvokeWithStart(ctx context.Context, call genx.ToolCall, start func() func() error) (genx.ToolResult, error) {
 	if s == nil || s.invoker == nil {
 		return genx.ToolResult{}, fmt.Errorf("%w: ToolInvoker is not configured", ErrInvalidCall)
 	}
@@ -89,7 +95,14 @@ func (s *State) Invoke(ctx context.Context, call genx.ToolCall) (genx.ToolResult
 	s.seen[call.ID] = struct{}{}
 	s.count++
 	s.mu.Unlock()
+	var join func() error
+	if start != nil {
+		join = start()
+	}
 	result, err := s.invoker.InvokeTool(ctx, name, json.RawMessage(call.FuncCall.Arguments))
+	if join != nil {
+		err = errors.Join(err, join())
+	}
 	if err != nil {
 		return genx.ToolResult{}, fmt.Errorf("genx: invoke tool %q for call %q: %w", name, call.ID, err)
 	}

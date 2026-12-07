@@ -260,6 +260,11 @@ func mapNode(public apitypes.EinoNode) (genxeino.NodeDefinition, error) {
 				node.ChatModel.ToolWaitNotice.Scope = genxeino.ToolWaitNoticeScope(*notice.Scope)
 			}
 		}
+		if notice := value.ToolStartNotice; notice != nil {
+			node.ChatModel.ToolStartNotice = &genxeino.ToolStartNotice{
+				ToolAlias: notice.ToolAlias, Messages: notice.Messages,
+			}
+		}
 		if output := value.StructuredOutput; output != nil {
 			encoded, err := json.Marshal(output.Schema)
 			if err != nil {

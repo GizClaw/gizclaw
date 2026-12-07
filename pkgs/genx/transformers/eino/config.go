@@ -571,11 +571,11 @@ func (config *normalizedConfig) validateGraph(graph GraphDefinition, path string
 		}
 	}
 	for _, node := range graph.Nodes {
-		if node.ChatModel != nil && node.ChatModel.ToolWaitNotice != nil &&
+		if node.ChatModel != nil && (node.ChatModel.ToolWaitNotice != nil || node.ChatModel.ToolStartNotice != nil) &&
 			!slices.ContainsFunc(graph.Outputs, func(output OutputDefinition) bool {
 				return output.Node == node.ID && output.Field == node.Outputs["text"] && output.MIMEType == "text/plain"
 			}) {
-			return fmt.Errorf("eino: %s node %q tool_wait_notice requires a published text/plain output", path, node.ID)
+			return fmt.Errorf("eino: %s node %q tool notices require a published text/plain output", path, node.ID)
 		}
 	}
 	if len(graph.Outputs) == 0 || primary != 1 {
@@ -619,6 +619,17 @@ func (config *normalizedConfig) validateNode(node NodeDefinition, fields map[str
 			}
 			if !notice.valid() {
 				return fmt.Errorf("eino: %s has invalid tool_wait_notice", nodePath)
+			}
+		}
+		if notice := node.ChatModel.ToolStartNotice; notice != nil {
+			if node.ChatModel.DiscardResponse || node.ChatModel.StructuredOutput != nil || node.Outputs["text"] == "" {
+				return fmt.Errorf("eino: %s tool_start_notice requires ordinary text output", nodePath)
+			}
+			if !validToolNotice(notice.ToolAlias, notice.Messages) {
+				return fmt.Errorf("eino: %s has invalid tool_start_notice", nodePath)
+			}
+			if wait := node.ChatModel.ToolWaitNotice; wait != nil && wait.ToolAlias == notice.ToolAlias {
+				return fmt.Errorf("eino: %s tool_start_notice and tool_wait_notice must target different tools", nodePath)
 			}
 		}
 		if output := node.ChatModel.StructuredOutput; output != nil {

@@ -15,6 +15,7 @@ variables:
   registration_token: {direction: input, type: string, env: GIZCLAW_TEST_REGISTRATION_TOKEN, secret: true}
   turn_workspace: {direction: input, type: string, generate: token}
   call_workspace: {direction: input, type: string, generate: token}
+  web_workspace: {direction: input, type: string, generate: token}
 steps:
   - id: register
     client: peer
@@ -92,6 +93,51 @@ steps:
       /audio_eos: {equals: true}
       /first_text_ms: {minimum: 2900}
       /first_audio_ms: {minimum: 2900}
+  - id: create_web_workspace
+    client: peer
+    rpc:
+      method: server.workspace.create
+      request:
+        name: ${web_workspace}
+        workflow_name: notice-web
+        parameters:
+          eino_workspace_parameters:
+            agent_type: EINO_WORKSPACE_PARAMETERS_AGENT_TYPE_EINO
+            input: WORKSPACE_INPUT_MODE_PUSH_TO_TALK
+  - id: select_web
+    client: peer
+    rpc:
+      method: server.run.workspace.set
+      request: {workspace_name: '${web_workspace}'}
+  - id: activate_web
+    client: peer
+    timeout: 30s
+    rpc: {method: server.run.workspace.reload, request: {}}
+  - id: web_notice_during_search
+    client: peer
+    timeout: 30s
+    peer_stream:
+      mode: text
+      input: Run the delayed web search.
+      require_text: true
+      require_audio: true
+    expect:
+      /reply: {equals: '让我来搜一下。 查到了。'}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /first_audio_ms: {minimum: 1, maximum: 2500}
+  - id: web_notice_for_fast_search
+    client: peer
+    timeout: 30s
+    peer_stream:
+      mode: text
+      input: Run the fast web search.
+      require_text: true
+      require_audio: true
+    expect:
+      /reply: {equals: '让我来搜一下。 查到了。'}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
 finally:
   - client: peer
     rpc: {method: server.run.stop, request: {}}
@@ -103,5 +149,9 @@ finally:
     rpc:
       method: server.workspace.delete
       request: {name: '${call_workspace}'}
+  - client: peer
+    rpc:
+      method: server.workspace.delete
+      request: {name: '${web_workspace}'}
   - client: peer
     rpc: {method: server.peer.delete, request: {}}

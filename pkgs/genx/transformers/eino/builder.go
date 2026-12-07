@@ -509,7 +509,11 @@ func (chatModel *streamingChatModel) Generate(
 	var availabilityMessage *schema.Message
 	var content strings.Builder
 	textField := chatModel.node.Outputs["text"]
-	var noticeAlias string
+	var noticeAlias, startAlias string
+	startNotice := chatModel.node.ChatModel.ToolStartNotice
+	if startNotice != nil {
+		startAlias = startNotice.ToolAlias
+	}
 	notice := chatModel.node.ChatModel.ToolWaitNotice
 	if notice != nil {
 		noticeAlias = notice.ToolAlias
@@ -523,7 +527,7 @@ func (chatModel *streamingChatModel) Generate(
 		defer func() { _ = turnNotice.finish() }()
 	}
 	for {
-		tools, noticeTool, toolErr := einoToolCatalog(ctx, chatModel.toolInvoker, noticeAlias)
+		tools, noticeTool, startTool, toolErr := einoToolCatalog(ctx, chatModel.toolInvoker, noticeAlias, startAlias)
 		if toolErr != nil {
 			return nil, toolErr
 		}
@@ -625,15 +629,33 @@ func (chatModel *streamingChatModel) Generate(
 			var stopNotice func() (bool, error)
 			if turnNotice != nil && noticeTool != "" && call.Function.Name == noticeTool {
 				turnNotice.start(ctx, notice.Delay, func() error {
-					return chatModel.publishWaitNotice(state, textField, notice)
+					return chatModel.publishToolNotice(state, textField, notice.Messages)
 				})
 			} else if turnNotice == nil && !noticeScheduled && noticeTool != "" && call.Function.Name == noticeTool {
 				noticeScheduled = true
 				stopNotice = scheduleToolWaitNotice(ctx, notice.Delay, func() error {
-					return chatModel.publishWaitNotice(state, textField, notice)
+					return chatModel.publishToolNotice(state, textField, notice.Messages)
 				})
 			}
-			result, invokeErr := callState.Invoke(invokeCtx, toolCall)
+			var onStart func() func() error
+			if startTool != "" && call.Function.Name == startTool {
+				onStart = func() func() error {
+					published := make(chan error, 1)
+					go func() {
+						if err := turnNotice.finish(); err != nil {
+							published <- err
+							return
+						}
+						if err := ctx.Err(); err != nil {
+							published <- err
+							return
+						}
+						published <- chatModel.publishToolNotice(state, textField, startNotice.Messages)
+					}()
+					return func() error { return <-published }
+				}
+			}
+			result, invokeErr := callState.InvokeWithStart(invokeCtx, toolCall, onStart)
 			if stopNotice != nil {
 				var noticeErr error
 				_, noticeErr = stopNotice()
