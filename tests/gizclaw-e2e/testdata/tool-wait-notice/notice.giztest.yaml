@@ -1,0 +1,107 @@
+# User Story:
+# As a device asking for a song whose quick catalog search is followed by a silent tool chain,
+# I want one short notice before the reply when the turn waits past the delay,
+# So that I hear the request was taken instead of seconds of silence.
+# The local model fixture answers the search round at once and holds the next
+# round for 3 s. The local MCP search returns at once. The turn-scoped Workflow
+# must deliver notice audio during that wait. The call-scoped Workflow stays quiet.
+version: gizclaw.test/v1alpha1
+name: eino.tool-wait-notice.scope
+timeout: 90s
+clients:
+  peer: {identity: ephemeral, connection: webrtc, access_point: '${endpoint}'}
+variables:
+  endpoint: {direction: input, type: string, env: GIZCLAW_TEST_ENDPOINT}
+  registration_token: {direction: input, type: string, env: GIZCLAW_TEST_REGISTRATION_TOKEN, secret: true}
+  turn_workspace: {direction: input, type: string, generate: token}
+  call_workspace: {direction: input, type: string, generate: token}
+steps:
+  - id: register
+    client: peer
+    rpc:
+      method: server.register
+      request: {token: '${registration_token}'}
+  - id: create_turn_workspace
+    client: peer
+    rpc:
+      method: server.workspace.create
+      request:
+        name: ${turn_workspace}
+        workflow_name: notice-turn
+        parameters:
+          eino_workspace_parameters:
+            agent_type: EINO_WORKSPACE_PARAMETERS_AGENT_TYPE_EINO
+            input: WORKSPACE_INPUT_MODE_PUSH_TO_TALK
+  - id: create_call_workspace
+    client: peer
+    rpc:
+      method: server.workspace.create
+      request:
+        name: ${call_workspace}
+        workflow_name: notice-call
+        parameters:
+          eino_workspace_parameters:
+            agent_type: EINO_WORKSPACE_PARAMETERS_AGENT_TYPE_EINO
+            input: WORKSPACE_INPUT_MODE_PUSH_TO_TALK
+  - id: select_turn
+    client: peer
+    rpc:
+      method: server.run.workspace.set
+      request: {workspace_name: '${turn_workspace}'}
+  - id: activate_turn
+    client: peer
+    timeout: 30s
+    rpc: {method: server.run.workspace.reload, request: {}}
+  - id: turn_scope_notice
+    client: peer
+    timeout: 30s
+    peer_stream:
+      mode: text
+      input: 播放小鸟飞飞
+      require_text: true
+      require_audio: true
+    expect:
+      # One complete notice precedes the reply.
+      /reply: {equals: '我先找找。 找到了。'}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      # Both text and audio must reach the peer before the model replies.
+      /first_text_ms: {minimum: 900, maximum: 2800}
+      /first_audio_ms: {minimum: 900, maximum: 2800}
+  - id: select_call
+    client: peer
+    rpc:
+      method: server.run.workspace.set
+      request: {workspace_name: '${call_workspace}'}
+  - id: activate_call
+    client: peer
+    timeout: 30s
+    rpc: {method: server.run.workspace.reload, request: {}}
+  - id: call_scope_quiet
+    client: peer
+    timeout: 30s
+    peer_stream:
+      mode: text
+      input: 播放小鸟飞飞
+      require_text: true
+      require_audio: true
+    expect:
+      # The search returned within the delay, so the call scope stays quiet.
+      /reply: {equals: '找到了。'}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /first_text_ms: {minimum: 2900}
+      /first_audio_ms: {minimum: 2900}
+finally:
+  - client: peer
+    rpc: {method: server.run.stop, request: {}}
+  - client: peer
+    rpc:
+      method: server.workspace.delete
+      request: {name: '${turn_workspace}'}
+  - client: peer
+    rpc:
+      method: server.workspace.delete
+      request: {name: '${call_workspace}'}
+  - client: peer
+    rpc: {method: server.peer.delete, request: {}}

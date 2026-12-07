@@ -1,0 +1,204 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	giztestcmd "github.com/GizClaw/gizclaw-go/cmd/internal/commands/giztest"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/apitypes"
+	"github.com/GizClaw/gizclaw-go/pkgs/giztest"
+	"github.com/GizClaw/gizclaw-go/sdk/go/gizcli"
+	"github.com/GizClaw/gizclaw-go/sdk/go/gizcli/adminresource"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// toolWaitNoticeSlowRound is how long the model fixture holds the round after
+// the catalog search, standing in for the silent tool chain of a song request.
+const toolWaitNoticeSlowRound = 3 * time.Second
+
+type toolWaitNoticeFixture struct {
+	mu       sync.Mutex
+	rounds   []string
+	searches int
+}
+
+// Run the committed Giztest with real Server, Edge, WebRTC, Eino, the MCP
+// client and its tool alias. The model and the MCP catalog are local fixtures.
+func TestToolWaitNoticeGiztest(t *testing.T) {
+	fixture := &toolWaitNoticeFixture{}
+	provider := http.NewServeMux()
+	provider.HandleFunc("/api/v3/chat/completions", fixture.chat)
+	speech := &podcastProtocolFixture{}
+	provider.HandleFunc("/v1/t2a_v2", speech.speech)
+	model := httptest.NewServer(provider)
+	t.Cleanup(model.Close)
+	catalog := mcp.NewServer(&mcp.Implementation{Name: "catalog-fixture", Version: "1"}, nil)
+	mcp.AddTool(catalog, &mcp.Tool{Name: "search_catalog", Description: "Search the music catalog."},
+		func(_ context.Context, _ *mcp.CallToolRequest, args struct {
+			Q string `json:"q"`
+		}) (*mcp.CallToolResult, any, error) {
+			fixture.mu.Lock()
+			fixture.searches++
+			fixture.mu.Unlock()
+			return nil, map[string]any{"results": []map[string]string{{"id": "music.bird-wings", "title": args.Q}}}, nil
+		})
+	mcpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return catalog },
+		&mcp.StreamableHTTPOptions{JSONResponse: true, Stateless: true}))
+	t.Cleanup(mcpServer.Close)
+
+	withPeerControlServer(t, 8, func(ctx context.Context, _ *gizclaw.Server, admin *gizcli.Client, _, edgeURL string) {
+		root := filepath.Join("..", "..", "..", "tests", "gizclaw-e2e", "testdata", "tool-wait-notice")
+		data, err := os.ReadFile(filepath.Join(root, "resources.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const token = "local-tool-wait-notice-token"
+		data = bytes.ReplaceAll(data, []byte("FIXTURE_ENDPOINT"), []byte(model.URL))
+		data = bytes.ReplaceAll(data, []byte("FIXTURE_MCP"), []byte(mcpServer.URL))
+		data = bytes.ReplaceAll(data, []byte("FIXTURE_TOKEN"), []byte(token))
+		var resource apitypes.Resource
+		if err := json.Unmarshal(data, &resource); err != nil {
+			t.Fatal(err)
+		}
+		api, err := admin.ServerAdminClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adminresource.NewClient(api, nil).ApplyResource(ctx, resource); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIZCLAW_TEST_ENDPOINT", edgeURL)
+		t.Setenv("GIZCLAW_TEST_REGISTRATION_TOKEN", token)
+		directory := os.Getenv("GIZCLAW_TOOL_WAIT_NOTICE_EVIDENCE")
+		if directory == "" {
+			directory = t.TempDir()
+		}
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+		reportPath := filepath.Join(directory, "giztest.json")
+		command := giztestcmd.NewCmd()
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs([]string{"run", filepath.Join(root, "notice.giztest.yaml"), "--parallel", "1", "--report", reportPath})
+		runErr := command.ExecuteContext(ctx)
+		if err := os.WriteFile(filepath.Join(directory, "runner.log"), output.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		report, readErr := os.ReadFile(reportPath)
+		if runErr != nil || readErr != nil {
+			t.Fatalf("tool wait notice Giztest failed: %v, report: %v\n%s\n%s", runErr, readErr, output.String(), report)
+		}
+		var parsed giztest.Report
+		if err := json.Unmarshal(report, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Status != "passed" || len(parsed.Tasks) != 1 {
+			t.Fatalf("incomplete tool wait notice Giztest: %s", report)
+		}
+		for _, step := range append(parsed.Tasks[0].Steps, parsed.Tasks[0].Cleanup...) {
+			if step.Status != "passed" {
+				t.Fatalf("step %s was %s", step.ID, step.Status)
+			}
+		}
+		fixture.mu.Lock()
+		rounds, searches := strings.Join(fixture.rounds, ","), fixture.searches
+		fixture.mu.Unlock()
+		// Each turn: one search proposal, one real MCP search, one slow reply round.
+		if rounds != "search,reply,search,reply" || searches != 2 {
+			t.Fatalf("unexpected fixture traffic: rounds=%s searches=%d", rounds, searches)
+		}
+		t.Logf("turn scope published one notice during the slow round; call scope stayed quiet; evidence: %s", directory)
+	})
+}
+
+// chat implements the streaming chat completions protocol used by the Volc
+// adapter. The first round proposes the catalog search; the round carrying its
+// result waits toolWaitNoticeSlowRound and then replies.
+func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/api/v3/chat/completions" {
+		http.NotFound(w, r)
+		return
+	}
+	var request struct {
+		Messages []struct {
+			Role string `json:"role"`
+		} `json:"messages"`
+		Tools []struct {
+			Function struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&request); err != nil {
+		http.Error(w, "invalid model request", http.StatusBadRequest)
+		return
+	}
+	answered := len(request.Messages) > 0 && request.Messages[len(request.Messages)-1].Role == "tool"
+	var parts []map[string]any
+	if answered {
+		f.record("reply")
+		select {
+		case <-time.After(toolWaitNoticeSlowRound):
+		case <-r.Context().Done():
+			return
+		}
+		parts = []map[string]any{
+			{"delta": map[string]any{"role": "assistant", "content": "找到了。"}, "finish_reason": nil},
+			{"delta": map[string]any{}, "finish_reason": "stop"},
+		}
+	} else {
+		// MCP functions reach the model under hashed names; the description
+		// keeps the remote tool name.
+		name := ""
+		for _, tool := range request.Tools {
+			if strings.HasPrefix(tool.Function.Description, "search_catalog from MCP source litelink") {
+				name = tool.Function.Name
+			}
+		}
+		if name == "" {
+			http.Error(w, "search_catalog was not offered", http.StatusBadRequest)
+			return
+		}
+		f.record("search")
+		parts = []map[string]any{
+			{"delta": map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "call-search", "type": "function",
+				"function": map[string]any{"name": name, "arguments": `{"q":"小鸟飞飞"}`},
+			}}}, "finish_reason": nil},
+			{"delta": map[string]any{}, "finish_reason": "tool_calls"},
+		}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, part := range parts {
+		data, err := json.Marshal(map[string]any{"id": "tool-wait-notice", "object": "chat.completion.chunk", "model": "doubao-seed-2-1-lite-260915", "choices": []any{part}})
+		if err != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			return
+		}
+		w.(http.Flusher).Flush()
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+}
+
+func (f *toolWaitNoticeFixture) record(round string) {
+	f.mu.Lock()
+	f.rounds = append(f.rounds, round)
+	f.mu.Unlock()
+}
