@@ -46,12 +46,26 @@ type ChatModelNode struct {
 	DiscardResponse bool
 }
 
-// ToolWaitNotice publishes a configured sentence during a pending tool call.
+// ToolWaitNotice publishes a configured sentence while a matching tool call,
+// or with ToolWaitNoticeScopeTurn the remaining tool work of the turn, is pending.
 type ToolWaitNotice struct {
 	ToolAlias string
 	Delay     time.Duration
 	Messages  []string
+	// Scope selects the waiting period. The zero value behaves as ToolWaitNoticeScopeCall.
+	Scope ToolWaitNoticeScope
 }
+
+// ToolWaitNoticeScope selects which pending work a ToolWaitNotice times.
+type ToolWaitNoticeScope string
+
+const (
+	// ToolWaitNoticeScopeCall times only the first matching tool call.
+	ToolWaitNoticeScopeCall ToolWaitNoticeScope = "call"
+	// ToolWaitNoticeScopeTurn times from the first matching tool call until the
+	// ChatModel publishes reply text or returns, across later model rounds and tools.
+	ToolWaitNoticeScopeTurn ToolWaitNoticeScope = "turn"
+)
 
 // StructuredOutput declares one provider-enforced JSON object response.
 // The schema is snapshotted with the Graph and must not be mutated by a component.

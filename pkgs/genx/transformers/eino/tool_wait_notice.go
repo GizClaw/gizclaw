@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -11,6 +12,11 @@ import (
 
 func (notice ToolWaitNotice) valid() bool {
 	alias := strings.TrimSpace(notice.ToolAlias)
+	switch notice.Scope {
+	case "", ToolWaitNoticeScopeCall, ToolWaitNoticeScopeTurn:
+	default:
+		return false
+	}
 	if alias == "" || alias != notice.ToolAlias || utf8.RuneCountInString(alias) > 256 ||
 		notice.Delay < 100*time.Millisecond || notice.Delay > 10*time.Second ||
 		len(notice.Messages) < 1 || len(notice.Messages) > 8 {
@@ -47,6 +53,54 @@ func scheduleToolWaitNotice(ctx context.Context, delay time.Duration, publish fu
 		<-done
 		return sent, err
 	}
+}
+
+// turnWaitNotice times one turn-scoped notice inside a single Generate call.
+// Its lock serializes the notice with reply text, so the notice is published
+// whole before the reply or not at all. A nil receiver is inactive.
+type turnWaitNotice struct {
+	mu    sync.Mutex
+	timer *time.Timer
+	done  bool
+	err   error
+}
+
+// start arms the timer once. It does nothing after finish or a previous start.
+func (notice *turnWaitNotice) start(ctx context.Context, delay time.Duration, publish func() error) {
+	if notice == nil {
+		return
+	}
+	notice.mu.Lock()
+	defer notice.mu.Unlock()
+	if notice.done || notice.timer != nil {
+		return
+	}
+	notice.timer = time.AfterFunc(delay, func() {
+		notice.mu.Lock()
+		defer notice.mu.Unlock()
+		if notice.done || ctx.Err() != nil {
+			return
+		}
+		notice.done = true
+		notice.err = publish()
+	})
+}
+
+// finish prevents any later notice, waiting for one that is being published,
+// and returns that notice's publication error once.
+func (notice *turnWaitNotice) finish() error {
+	if notice == nil {
+		return nil
+	}
+	notice.mu.Lock()
+	defer notice.mu.Unlock()
+	notice.done = true
+	if notice.timer != nil {
+		notice.timer.Stop()
+	}
+	err := notice.err
+	notice.err = nil
+	return err
 }
 
 func (chatModel *streamingChatModel) publishWaitNotice(state *runState, textField string, notice *ToolWaitNotice) error {

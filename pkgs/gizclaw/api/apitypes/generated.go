@@ -1138,6 +1138,24 @@ func (e EinoSubgraphNodeType) Valid() bool {
 	}
 }
 
+// Defines values for EinoToolWaitNoticeScope.
+const (
+	EinoToolWaitNoticeScopeCall EinoToolWaitNoticeScope = "call"
+	EinoToolWaitNoticeScopeTurn EinoToolWaitNoticeScope = "turn"
+)
+
+// Valid indicates whether the value is a known member of the EinoToolWaitNoticeScope enum.
+func (e EinoToolWaitNoticeScope) Valid() bool {
+	switch e {
+	case EinoToolWaitNoticeScopeCall:
+		return true
+	case EinoToolWaitNoticeScopeTurn:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for EinoTransformMessageRole.
 const (
 	EinoTransformMessageRoleAssistant EinoTransformMessageRole = "assistant"
@@ -4099,10 +4117,16 @@ type EinoSubgraphNodeType string
 
 // EinoToolWaitNotice Publish one configured sentence while a matching tool call remains pending. The node must publish a text output.
 type EinoToolWaitNotice struct {
-	DelayMs   int      `json:"delay_ms"`
-	Messages  []string `json:"messages"`
-	ToolAlias string   `json:"tool_alias"`
+	DelayMs  int      `json:"delay_ms"`
+	Messages []string `json:"messages"`
+
+	// Scope call times only the first matching tool call. turn starts at the first matching tool call and keeps timing across later model rounds and tool calls until the node publishes reply text.
+	Scope     *EinoToolWaitNoticeScope `json:"scope,omitempty"`
+	ToolAlias string                   `json:"tool_alias"`
 }
+
+// EinoToolWaitNoticeScope call times only the first matching tool call. turn starts at the first matching tool call and keeps timing across later model rounds and tool calls until the node publishes reply text.
+type EinoToolWaitNoticeScope string
 
 // EinoTransformMessage defines model for EinoTransformMessage.
 type EinoTransformMessage struct {
