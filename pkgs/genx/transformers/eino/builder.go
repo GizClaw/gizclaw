@@ -519,6 +519,7 @@ func (chatModel *streamingChatModel) Generate(
 		noticeAlias = notice.ToolAlias
 	}
 	noticeScheduled := false
+	startNoticeSent := false
 	// A turn-scoped notice keeps timing across later model rounds and tools
 	// until reply text is published, so it covers the whole silent tool chain.
 	var turnNotice *turnWaitNotice
@@ -638,8 +639,10 @@ func (chatModel *streamingChatModel) Generate(
 				})
 			}
 			var onStart func() func() error
-			if startTool != "" && call.Function.Name == startTool {
+			if !startNoticeSent && startTool != "" && call.Function.Name == startTool {
 				onStart = func() func() error {
+					// The invoker calls this synchronously after admitting the tool call.
+					startNoticeSent = true
 					published := make(chan error, 1)
 					go func() {
 						if err := turnNotice.finish(); err != nil {

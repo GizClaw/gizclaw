@@ -116,7 +116,7 @@ go test -count=1 -run '^TestToolWaitNoticeGiztest$' ./cmd/internal/server
 
 真实 Server、Edge、WebRTC Peer、MCP client 与 Eino 运行 `tests/gizclaw-e2e/testdata/tool-wait-notice/notice.giztest.yaml`。本地 MCP 夹具的 `search_catalog` 立即返回。Ark 协议夹具第一轮提出搜索，带搜索结果的下一轮等待 3 秒后回复。`scope: turn` 的 Workspace 必须在这段等待中交付一次提示文本与音频，再交付正式回复。`scope: call` 的 Workspace 在正式回复前保持静默。Go 测试另核对每轮各一次搜索提议、MCP 搜索与回复轮。模型、曲库与语音合成使用本地协议夹具，无需云凭据。
 
-同一用例用本地搜索工具验证 `tool_start_notice`。延迟 3 秒的搜索必须在返回前将提示音频送到 Peer，立即返回的搜索也必须先交付提示文本再交付正式回复。两种情况都检查文本与音频结束信号。
+同一用例用本地搜索工具验证 `tool_start_notice`。延迟 3 秒的搜索必须在返回前将提示音频送到 Peer，立即返回的搜索也必须先交付提示文本再交付正式回复。同一轮连续调用两次搜索时，只播报一次提示，两次搜索都必须执行。用例检查提示与回复的顺序以及文本和音频结束信号。
 
 ## Docker 镜像来源
 

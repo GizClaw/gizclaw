@@ -2754,7 +2754,7 @@ export type EinoSubgraphNode = EinoNodeBase & {
 };
 
 /**
- * Publish one configured sentence concurrently with each matching tool invocation. The node must publish a text output.
+ * Publish one configured sentence concurrently with the first matching tool invocation of the model turn. The node must publish a text output.
  */
 export type EinoToolStartNotice = {
     tool_alias: string;

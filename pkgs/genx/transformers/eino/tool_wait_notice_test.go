@@ -48,9 +48,12 @@ func TestToolWaitNotice(t *testing.T) {
 		alias  string
 		wait   time.Duration
 		verify bool
+		start  bool
 		want   bool
 	}{
 		{name: "quick search", alias: alias, wait: 100 * time.Millisecond},
+		{name: "start notice with immediate repeated searches", alias: alias, start: true, want: true},
+		{name: "start notice with unrelated calls", alias: "music.play", start: true},
 		{name: "slow search", alias: alias, wait: 2 * time.Second, want: true},
 		{name: "unrelated tool", alias: "music.play", wait: 2 * time.Second},
 		{name: "verified slow search", alias: alias, wait: 2 * time.Second, want: true, verify: true},
@@ -80,7 +83,12 @@ func TestToolWaitNotice(t *testing.T) {
 				config := chatConfig(&componentMapResolver{chat: chat})
 				config.ToolInvoker = invoker
 				for _, node := range config.Graph.Nodes {
-					if node.ChatModel != nil {
+					if node.ChatModel == nil {
+						continue
+					}
+					if scenario.start {
+						node.ChatModel.ToolStartNotice = &ToolStartNotice{ToolAlias: alias, Messages: []string{strings.TrimSpace(cue)}}
+					} else {
 						node.ChatModel.ToolWaitNotice = &ToolWaitNotice{
 							ToolAlias: alias, Delay: time.Second, Messages: []string{strings.TrimSpace(cue)},
 						}
@@ -122,7 +130,7 @@ func TestToolWaitNotice(t *testing.T) {
 						if part == genx.Text(cue) {
 							firstNotice++
 							synctest.Wait()
-							if firstSearchReturned.Load() {
+							if !scenario.start && firstSearchReturned.Load() {
 								t.Error("notice arrived after the search returned")
 							}
 						}
@@ -131,7 +139,7 @@ func TestToolWaitNotice(t *testing.T) {
 						if len(part.Data) > 0 && part.Data[0] == 1 {
 							cueAudio++
 							synctest.Wait()
-							if firstSearchReturned.Load() {
+							if !scenario.start && firstSearchReturned.Load() {
 								t.Error("notice audio arrived after the search returned")
 							}
 						}
