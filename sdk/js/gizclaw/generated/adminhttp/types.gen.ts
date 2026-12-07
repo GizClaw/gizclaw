@@ -2758,6 +2758,10 @@ export type EinoSubgraphNode = EinoNodeBase & {
 export type EinoToolWaitNotice = {
     tool_alias: string;
     delay_ms: number;
+    /**
+     * call times only the first matching tool call. turn starts at the first matching tool call and keeps timing across later model rounds and tool calls until the node publishes reply text.
+     */
+    scope?: 'call' | 'turn';
     messages: Array<string>;
 };
 

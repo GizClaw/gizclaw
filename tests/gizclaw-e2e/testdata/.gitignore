@@ -18,6 +18,9 @@
 !mcp-litelink/music.giztest.yaml
 !mcp-litelink/music-clarification.giztest.yaml
 !mcp-litelink/album.giztest.yaml
+!tool-wait-notice/
+!tool-wait-notice/resources.json
+!tool-wait-notice/notice.giztest.yaml
 !.gitignore
 !resources/
 !resources/**/

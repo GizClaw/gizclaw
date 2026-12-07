@@ -1,0 +1,406 @@
+{
+  "apiVersion": "gizclaw.admin/v1alpha1",
+  "kind": "ResourceList",
+  "spec": {
+    "items": [
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Credential",
+        "metadata": {
+          "id": "tool-wait-notice-volc"
+        },
+        "spec": {
+          "provider": "volc",
+          "description": "Local protocol fixture for tool wait notices",
+          "body": {
+            "ark_api_key": "local-protocol-fixture"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "VolcTenant",
+        "metadata": {
+          "id": "tool-wait-notice-volc"
+        },
+        "spec": {
+          "credential_id": "tool-wait-notice-volc",
+          "endpoint": "FIXTURE_ENDPOINT/api/v3"
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Model",
+        "metadata": {
+          "id": "tool-wait-notice-llm"
+        },
+        "spec": {
+          "kind": "llm",
+          "source": "manual",
+          "provider": {
+            "kind": "volc-tenant",
+            "id": "tool-wait-notice-volc"
+          },
+          "provider_data": {
+            "api_mode": "chat_completions",
+            "upstream_model": "doubao-seed-2-1-lite-260915",
+            "support_text_only": true,
+            "support_tool_calls": true,
+            "use_system_role": true,
+            "thinking_param": "thinking.type",
+            "default_thinking_level": "disabled"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Credential",
+        "metadata": {
+          "id": "tool-wait-notice-speech"
+        },
+        "spec": {
+          "provider": "minimax",
+          "body": {
+            "api_key": "local-protocol-fixture"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "MiniMaxTenant",
+        "metadata": {
+          "id": "tool-wait-notice-speech"
+        },
+        "spec": {
+          "credential_id": "tool-wait-notice-speech",
+          "base_url": "FIXTURE_ENDPOINT"
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Voice",
+        "metadata": {
+          "id": "tool-wait-notice-speech"
+        },
+        "spec": {
+          "source": "manual",
+          "provider": {
+            "kind": "minimax-tenant",
+            "id": "tool-wait-notice-speech"
+          },
+          "provider_data": {
+            "voice_id": "tool-wait-notice",
+            "model": "protocol-fixture",
+            "format": "ogg_opus"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Workflow",
+        "metadata": {
+          "id": "tool-wait-notice-turn"
+        },
+        "spec": {
+          "driver": "eino",
+          "eino": {
+            "graph": {
+              "name": "tool-wait-notice-turn",
+              "compile": {
+                "node_trigger_mode": "any_predecessor"
+              },
+              "state": {
+                "fields": [
+                  {
+                    "name": "messages",
+                    "type": "messages",
+                    "merge": "replace"
+                  },
+                  {
+                    "name": "answer",
+                    "type": "string",
+                    "merge": "replace"
+                  }
+                ]
+              },
+              "nodes": [
+                {
+                  "id": "prompt",
+                  "type": "prompt",
+                  "format": "f_string",
+                  "messages": [
+                    {
+                      "role": "system",
+                      "template": "用 LiteLink search_catalog 查找用户点播的歌曲。"
+                    },
+                    {
+                      "placeholder": "history",
+                      "optional": true
+                    }
+                  ],
+                  "inputs": {
+                    "history": {
+                      "from": "input.messages"
+                    }
+                  },
+                  "outputs": {
+                    "messages": "messages"
+                  }
+                },
+                {
+                  "id": "answer",
+                  "type": "chat_model",
+                  "model": "llm",
+                  "max_tokens": 1024,
+                  "inputs": {
+                    "messages": {
+                      "from": "messages"
+                    }
+                  },
+                  "outputs": {
+                    "text": "answer"
+                  },
+                  "tool_wait_notice": {
+                    "tool_alias": "litelink.call_tool.search_catalog",
+                    "delay_ms": 1000,
+                    "messages": [
+                      "我先找找。"
+                    ],
+                    "scope": "turn"
+                  }
+                }
+              ],
+              "edges": [
+                {
+                  "from": "start",
+                  "to": "prompt"
+                },
+                {
+                  "from": "prompt",
+                  "to": "answer"
+                },
+                {
+                  "from": "answer",
+                  "to": "end"
+                }
+              ],
+              "branches": [],
+              "outputs": [
+                {
+                  "node": "answer",
+                  "field": "answer",
+                  "name": "assistant",
+                  "mime_type": "text/plain",
+                  "primary": true
+                }
+              ]
+            },
+            "voice_adapter": {
+              "default_voice": "speech"
+            }
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Workflow",
+        "metadata": {
+          "id": "tool-wait-notice-call"
+        },
+        "spec": {
+          "driver": "eino",
+          "eino": {
+            "graph": {
+              "name": "tool-wait-notice-call",
+              "compile": {
+                "node_trigger_mode": "any_predecessor"
+              },
+              "state": {
+                "fields": [
+                  {
+                    "name": "messages",
+                    "type": "messages",
+                    "merge": "replace"
+                  },
+                  {
+                    "name": "answer",
+                    "type": "string",
+                    "merge": "replace"
+                  }
+                ]
+              },
+              "nodes": [
+                {
+                  "id": "prompt",
+                  "type": "prompt",
+                  "format": "f_string",
+                  "messages": [
+                    {
+                      "role": "system",
+                      "template": "用 LiteLink search_catalog 查找用户点播的歌曲。"
+                    },
+                    {
+                      "placeholder": "history",
+                      "optional": true
+                    }
+                  ],
+                  "inputs": {
+                    "history": {
+                      "from": "input.messages"
+                    }
+                  },
+                  "outputs": {
+                    "messages": "messages"
+                  }
+                },
+                {
+                  "id": "answer",
+                  "type": "chat_model",
+                  "model": "llm",
+                  "max_tokens": 1024,
+                  "inputs": {
+                    "messages": {
+                      "from": "messages"
+                    }
+                  },
+                  "outputs": {
+                    "text": "answer"
+                  },
+                  "tool_wait_notice": {
+                    "tool_alias": "litelink.call_tool.search_catalog",
+                    "delay_ms": 1000,
+                    "messages": [
+                      "我先找找。"
+                    ],
+                    "scope": "call"
+                  }
+                }
+              ],
+              "edges": [
+                {
+                  "from": "start",
+                  "to": "prompt"
+                },
+                {
+                  "from": "prompt",
+                  "to": "answer"
+                },
+                {
+                  "from": "answer",
+                  "to": "end"
+                }
+              ],
+              "branches": [],
+              "outputs": [
+                {
+                  "node": "answer",
+                  "field": "answer",
+                  "name": "assistant",
+                  "mime_type": "text/plain",
+                  "primary": true
+                }
+              ]
+            },
+            "voice_adapter": {
+              "default_voice": "speech"
+            }
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "RuntimeProfile",
+        "metadata": {
+          "id": "tool-wait-notice"
+        },
+        "spec": {
+          "resources": {
+            "models": {
+              "llm": {
+                "resource_id": "tool-wait-notice-llm",
+                "i18n": {
+                  "en": {
+                    "display_name": "Model fixture"
+                  },
+                  "zh-CN": {
+                    "display_name": "模型夹具"
+                  }
+                }
+              }
+            },
+            "mcp_servers": {
+              "litelink": {
+                "endpoint": "FIXTURE_MCP",
+                "refresh_interval": "5m"
+              }
+            },
+            "voices": {
+              "speech": {
+                "resource_id": "tool-wait-notice-speech",
+                "i18n": {
+                  "en": {
+                    "display_name": "Speech fixture"
+                  },
+                  "zh-CN": {
+                    "display_name": "语音夹具"
+                  }
+                }
+              }
+            }
+          },
+          "workflows": {
+            "notice-turn": {
+              "resource_id": "tool-wait-notice-turn",
+              "mcp": {
+                "litelink": {
+                  "resources": false,
+                  "tools": [
+                    "search_catalog"
+                  ]
+                }
+              },
+              "i18n": {
+                "en": {
+                  "display_name": "Turn notice"
+                },
+                "zh-CN": {
+                  "display_name": "Turn notice"
+                }
+              }
+            },
+            "notice-call": {
+              "resource_id": "tool-wait-notice-call",
+              "mcp": {
+                "litelink": {
+                  "resources": false,
+                  "tools": [
+                    "search_catalog"
+                  ]
+                }
+              },
+              "i18n": {
+                "en": {
+                  "display_name": "Call notice"
+                },
+                "zh-CN": {
+                  "display_name": "Call notice"
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "RegistrationToken",
+        "metadata": {
+          "id": "tool-wait-notice"
+        },
+        "spec": {
+          "token": "FIXTURE_TOKEN",
+          "runtime_profile_id": "tool-wait-notice"
+        }
+      }
+    ]
+  }
+}

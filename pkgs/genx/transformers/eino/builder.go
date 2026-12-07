@@ -515,6 +515,13 @@ func (chatModel *streamingChatModel) Generate(
 		noticeAlias = notice.ToolAlias
 	}
 	noticeScheduled := false
+	// A turn-scoped notice keeps timing across later model rounds and tools
+	// until reply text is published, so it covers the whole silent tool chain.
+	var turnNotice *turnWaitNotice
+	if notice != nil && notice.Scope == ToolWaitNoticeScopeTurn {
+		turnNotice = &turnWaitNotice{}
+		defer func() { _ = turnNotice.finish() }()
+	}
 	for {
 		tools, noticeTool, toolErr := einoToolCatalog(ctx, chatModel.toolInvoker, noticeAlias)
 		if toolErr != nil {
@@ -537,7 +544,7 @@ func (chatModel *streamingChatModel) Generate(
 		if streamErr != nil {
 			return nil, streamErr
 		}
-		chunks, streamErr := chatModel.receiveRound(reader, state, textField, &content, chatModel.verifyToolResponse == nil)
+		chunks, streamErr := chatModel.receiveRound(reader, state, textField, &content, chatModel.verifyToolResponse == nil, turnNotice)
 		reader.Close()
 		if errors.Is(streamErr, genx.ErrInvalidToolArguments) && chatModel.verifyToolResponse != nil && corrections < 2 {
 			// The malformed proposal has not reached the invoker or wire history.
@@ -585,9 +592,15 @@ func (chatModel *streamingChatModel) Generate(
 					messages = append(messages, &schema.Message{Role: schema.System, Name: "tool_response_feedback", Content: "The previous assistant draft was rejected and was not shown to the user. " + feedback + " Re-evaluate the actual user request using current Tool results. Do not repeat completed operations, invent authorization, or substitute another target."})
 					continue
 				}
+				if err := turnNotice.finish(); err != nil {
+					return nil, err
+				}
 				if err := chatModel.publishText(state, textField, &content, message.Content); err != nil {
 					return nil, err
 				}
+			}
+			if err := turnNotice.finish(); err != nil {
+				return nil, err
 			}
 			message.Content = content.String()
 			return message, nil
@@ -610,7 +623,11 @@ func (chatModel *streamingChatModel) Generate(
 				},
 			}
 			var stopNotice func() (bool, error)
-			if !noticeScheduled && noticeTool != "" && call.Function.Name == noticeTool {
+			if turnNotice != nil && noticeTool != "" && call.Function.Name == noticeTool {
+				turnNotice.start(ctx, notice.Delay, func() error {
+					return chatModel.publishWaitNotice(state, textField, notice)
+				})
+			} else if turnNotice == nil && !noticeScheduled && noticeTool != "" && call.Function.Name == noticeTool {
 				noticeScheduled = true
 				stopNotice = scheduleToolWaitNotice(ctx, notice.Delay, func() error {
 					return chatModel.publishWaitNotice(state, textField, notice)
@@ -639,6 +656,7 @@ func (chatModel *streamingChatModel) receiveRound(
 	textField string,
 	content *strings.Builder,
 	publish bool,
+	notice *turnWaitNotice,
 ) ([]*schema.Message, error) {
 	var chunks []*schema.Message
 	textBytes := 0
@@ -661,6 +679,12 @@ func (chatModel *streamingChatModel) receiveRound(
 		}
 		chunks = append(chunks, chunk)
 		if publish {
+			if chunk.Content != "" {
+				// Reply text ends the silent period; wait for an in-flight notice first.
+				if err := notice.finish(); err != nil {
+					return nil, err
+				}
+			}
 			if err := chatModel.publishText(state, textField, content, chunk.Content); err != nil {
 				return nil, err
 			}
