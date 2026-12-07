@@ -67,6 +67,8 @@ Prompt, ChatModel, and Retriever components are added through Eino's native `Add
 
 ChatModel uses the resolved Eino streaming interface. Text chunks are published incrementally when the model node owns a declared text output. When a `ToolInvoker` is configured, `ResolveTools` supplies function names, descriptions, and schemas through Eino model options. Correlated ToolCalls execute in model order through `InvokeTool(name, arguments)`, native tool messages are appended, and the same model node continues. Internal calls and results are not published. A requested text port fails when the completed model turn contains no text.
 
+A chat node with a published `text/plain` output can configure `tool_start_notice` with a `tool_alias` such as `web.search` and a list of complete sentences in `messages`. Each matching invocation starts its configured notice concurrently with the tool. The notice text precedes the model's continuation even when the tool returns immediately. Voice workflows use the existing TTS path. A node may also configure `tool_wait_notice` for a different alias. An immediate notice ends the silent period tracked by a turn-scoped wait notice.
+
 A host can also configure `Config.VerifyToolResponse`, receiving the actual
 `genx.ToolConversation` snapshot and final reply draft. Empty feedback accepts it;
 nonempty feedback permits at most two native-model corrections. The Transformer

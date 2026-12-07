@@ -2486,6 +2486,7 @@ export type EinoChatModelNode = EinoNodeBase & {
     discard_response?: boolean;
     structured_output?: EinoStructuredOutput;
     tool_wait_notice?: EinoToolWaitNotice;
+    tool_start_notice?: EinoToolStartNotice;
 };
 
 export type EinoConversation = {
@@ -2750,6 +2751,14 @@ export type EinoSubgraphNode = EinoNodeBase & {
         [key: string]: string;
     };
     graph: EinoGraph;
+};
+
+/**
+ * Publish one configured sentence concurrently with each matching tool invocation. The node must publish a text output.
+ */
+export type EinoToolStartNotice = {
+    tool_alias: string;
+    messages: Array<string>;
 };
 
 /**
