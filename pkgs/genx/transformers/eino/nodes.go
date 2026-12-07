@@ -47,8 +47,8 @@ type ChatModelNode struct {
 	DiscardResponse bool
 }
 
-// ToolStartNotice publishes one configured sentence in parallel with each
-// matching tool invocation.
+// ToolStartNotice publishes one configured sentence in parallel with the
+// first matching tool invocation of the model turn.
 type ToolStartNotice struct {
 	ToolAlias string
 	Messages  []string

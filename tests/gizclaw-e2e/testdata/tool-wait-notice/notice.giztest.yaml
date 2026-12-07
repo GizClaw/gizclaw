@@ -138,6 +138,18 @@ steps:
       /reply: {equals: '让我来搜一下。 查到了。'}
       /text_eos: {equals: true}
       /audio_eos: {equals: true}
+  - id: one_web_notice_for_multiple_searches
+    client: peer
+    timeout: 30s
+    peer_stream:
+      mode: text
+      input: Run two web searches in one turn.
+      require_text: true
+      require_audio: true
+    expect:
+      /reply: {equals: '让我来搜一下。 查到了。'}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
 finally:
   - client: peer
     rpc: {method: server.run.stop, request: {}}

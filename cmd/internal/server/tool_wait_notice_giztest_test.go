@@ -137,8 +137,8 @@ func TestToolWaitNoticeGiztest(t *testing.T) {
 		fixture.mu.Lock()
 		rounds, searches := strings.Join(fixture.rounds, ","), fixture.searches
 		fixture.mu.Unlock()
-		// Each turn: one search proposal, one real MCP search, one slow reply round.
-		if webSearches := fixture.webSearches.Load(); rounds != "search,reply,search,reply,web,web-reply,web,web-reply" || searches != 2 || webSearches != 2 {
+		// The web-search turns perform one delayed, one fast, and two fast calls respectively.
+		if webSearches := fixture.webSearches.Load(); rounds != "search,reply,search,reply,web,web-reply,web,web-reply,web,web-reply" || searches != 2 || webSearches != 4 {
 			t.Fatalf("unexpected fixture traffic: rounds=%s catalog searches=%d web searches=%d", rounds, searches, webSearches)
 		}
 		t.Logf("wait notices and immediate web search audio verified; evidence: %s", directory)
@@ -208,10 +208,14 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		arguments := `{"q":"小鸟飞飞"}`
+		repeatWeb := false
 		if mode == "web" {
 			last := string(request.Messages[len(request.Messages)-1].Content)
 			if strings.Contains(last, "delayed web search") {
 				arguments = `{"q":"delayed"}`
+			} else if strings.Contains(last, "two web searches") {
+				arguments = `{"q":"fast"}`
+				repeatWeb = true
 			} else if strings.Contains(last, "fast web search") {
 				arguments = `{"q":"fast"}`
 			} else {
@@ -220,11 +224,18 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.record(mode)
+		calls := []map[string]any{{
+			"index": 0, "id": "call-search", "type": "function",
+			"function": map[string]any{"name": name, "arguments": arguments},
+		}}
+		if repeatWeb {
+			calls = append(calls, map[string]any{
+				"index": 1, "id": "call-search-second", "type": "function",
+				"function": map[string]any{"name": name, "arguments": `{"q":"fast"}`},
+			})
+		}
 		parts = []map[string]any{
-			{"delta": map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
-				"index": 0, "id": "call-search", "type": "function",
-				"function": map[string]any{"name": name, "arguments": arguments},
-			}}}, "finish_reason": nil},
+			{"delta": map[string]any{"role": "assistant", "tool_calls": calls}, "finish_reason": nil},
 			{"delta": map[string]any{}, "finish_reason": "tool_calls"},
 		}
 	}
