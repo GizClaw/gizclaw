@@ -295,6 +295,24 @@ func TestTurnWaitNotice(t *testing.T) {
 			}
 		})
 	})
+	t.Run("finish waits for an in-flight notice", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var published atomic.Bool
+			notice := &turnWaitNotice{}
+			notice.start(t.Context(), time.Second, func() error {
+				time.Sleep(2 * time.Second)
+				published.Store(true)
+				return nil
+			})
+			time.Sleep(1500 * time.Millisecond)
+			if err := notice.finish(); err != nil {
+				t.Fatal(err)
+			}
+			if !published.Load() {
+				t.Fatal("finish returned while the notice was still being published")
+			}
+		})
+	})
 	t.Run("nil notice", func(t *testing.T) {
 		var notice *turnWaitNotice
 		notice.start(t.Context(), time.Millisecond, func() error { t.Error("nil notice published"); return nil })

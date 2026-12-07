@@ -56,13 +56,18 @@ func scheduleToolWaitNotice(ctx context.Context, delay time.Duration, publish fu
 }
 
 // turnWaitNotice times one turn-scoped notice inside a single Generate call.
-// Its lock serializes the notice with reply text, so the notice is published
-// whole before the reply or not at all. A nil receiver is inactive.
+// finish waits for a notice already being published, so the notice is
+// published whole before reply text or not at all. The lock guards only the
+// state transitions; publication and waiting happen outside it. A nil receiver
+// is inactive.
 type turnWaitNotice struct {
 	mu    sync.Mutex
 	timer *time.Timer
-	done  bool
-	err   error
+	// closed prevents any later notice once one fired or finish ran.
+	closed bool
+	// publishing is closed when an in-flight notice publication ends.
+	publishing chan struct{}
+	err        error
 }
 
 // start arms the timer once. It does nothing after finish or a previous start.
@@ -71,35 +76,52 @@ func (notice *turnWaitNotice) start(ctx context.Context, delay time.Duration, pu
 		return
 	}
 	notice.mu.Lock()
-	defer notice.mu.Unlock()
-	if notice.done || notice.timer != nil {
-		return
+	if !notice.closed && notice.timer == nil {
+		notice.timer = time.AfterFunc(delay, func() { notice.fire(ctx, publish) })
 	}
-	notice.timer = time.AfterFunc(delay, func() {
-		notice.mu.Lock()
-		defer notice.mu.Unlock()
-		if notice.done || ctx.Err() != nil {
-			return
-		}
-		notice.done = true
-		notice.err = publish()
-	})
+	notice.mu.Unlock()
 }
 
-// finish prevents any later notice, waiting for one that is being published,
+func (notice *turnWaitNotice) fire(ctx context.Context, publish func() error) {
+	notice.mu.Lock()
+	if notice.closed || ctx.Err() != nil {
+		notice.mu.Unlock()
+		return
+	}
+	notice.closed = true
+	published := make(chan struct{})
+	notice.publishing = published
+	notice.mu.Unlock()
+
+	err := publish()
+
+	notice.mu.Lock()
+	notice.err = err
+	notice.publishing = nil
+	notice.mu.Unlock()
+	close(published)
+}
+
+// finish prevents any later notice, waits for one that is being published,
 // and returns that notice's publication error once.
 func (notice *turnWaitNotice) finish() error {
 	if notice == nil {
 		return nil
 	}
 	notice.mu.Lock()
-	defer notice.mu.Unlock()
-	notice.done = true
+	notice.closed = true
 	if notice.timer != nil {
 		notice.timer.Stop()
 	}
+	published := notice.publishing
+	notice.mu.Unlock()
+	if published != nil {
+		<-published
+	}
+	notice.mu.Lock()
 	err := notice.err
 	notice.err = nil
+	notice.mu.Unlock()
 	return err
 }
 
