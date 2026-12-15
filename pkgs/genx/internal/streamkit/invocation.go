@@ -129,6 +129,13 @@ func (i *Invocation) EmitObserved(response *Response, chunk *genx.MessageChunk, 
 // later pre-delivery discard. It lets a composition layer preserve the
 // wrapped producer's pull-visible accounting across read-ahead buffering.
 func (i *Invocation) EmitTracked(response *Response, chunk *genx.MessageChunk, observe, abandon func(*genx.MessageChunk)) error {
+	return i.EmitTrackedWithTerminal(response, chunk, nil, observe, abandon)
+}
+
+// EmitTrackedWithTerminal also stamps a caller-owned replacement terminal with
+// the accepted chunk's epoch before publication. A source EOS alone cannot tell
+// whether a downstream response still has open sibling channels.
+func (i *Invocation) EmitTrackedWithTerminal(response *Response, chunk *genx.MessageChunk, terminal *genx.StreamCtrl, observe, abandon func(*genx.MessageChunk)) error {
 	if i == nil || response == nil || chunk == nil {
 		return ErrInactiveResponse
 	}
@@ -145,6 +152,10 @@ func (i *Invocation) EmitTracked(response *Response, chunk *genx.MessageChunk, o
 		return ErrInactiveResponse
 	}
 	response.markEpochEnd(chunk)
+	if terminal != nil {
+		terminal.ResponseEpoch = chunk.Ctrl.ResponseEpoch
+		terminal.ResponseEpochEnd = chunk.Ctrl.ResponseEpochEnd
+	}
 	if err := i.output.PushTracked(chunk, observe, abandon); err != nil {
 		i.closed = true
 		clear(i.responses)

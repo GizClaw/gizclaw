@@ -166,6 +166,7 @@ type dockRoute struct {
 
 	deliveryMu      sync.Mutex
 	pendingTerminal map[string]*genx.MessageChunk
+	preserveEpoch   bool
 	speakers        speakerParser
 	lastSegment     *ttsPipe
 	// segmentAudioMIME is the audio MIME type of the first speaker segment.
@@ -532,7 +533,7 @@ func (r *dockRun) emitSourceChunkLocked(route *dockRoute, emitted, source *genx.
 		return nil
 	}
 	mimeType, terminal := route.trackPendingTerminal(emitted)
-	err := r.invocation.EmitTracked(route.response, emitted, func(*genx.MessageChunk) {
+	err := r.invocation.EmitTrackedWithTerminal(route.response, emitted, route.terminalControl(terminal), func(*genx.MessageChunk) {
 		route.clearPendingTerminal(mimeType, terminal)
 		r.source.ObserveOutput(source)
 	}, func(*genx.MessageChunk) {
@@ -578,12 +579,13 @@ func (r *dockRun) route(chunk *genx.MessageChunk) (*dockRoute, error) {
 		return nil, err
 	}
 	route := &dockRoute{
-		response:  response,
-		role:      chunk.Role,
-		name:      chunk.Name,
-		label:     label,
-		ttsPipes:  make(map[string]*ttsPipe),
-		ttsRoutes: make(map[string]*dockTTSRoute),
+		response:      response,
+		role:          chunk.Role,
+		name:          chunk.Name,
+		label:         label,
+		preserveEpoch: r.dock.config.PreserveNamedOutputEpoch && label == "assistant" && chunk.Name != "" && chunk.Name != label,
+		ttsPipes:      make(map[string]*ttsPipe),
+		ttsRoutes:     make(map[string]*dockTTSRoute),
 	}
 	r.routes[streamID] = route
 	return route, nil
@@ -1069,7 +1071,7 @@ func (r *dockRun) emitPendingTTSEOS(route *dockRoute, ctrl *genx.StreamCtrl) err
 		}
 		copyTerminalError(chunk.Ctrl, ctrl)
 		trackedMIME, trackedTerminal := route.trackPendingTerminal(chunk)
-		if err := r.invocation.EmitTracked(route.response, chunk, func(*genx.MessageChunk) {
+		if err := r.invocation.EmitTrackedWithTerminal(route.response, chunk, route.terminalControl(trackedTerminal), func(*genx.MessageChunk) {
 			route.clearPendingTerminal(trackedMIME, trackedTerminal)
 		}, func(*genx.MessageChunk) {
 			route.clearPendingTerminal(trackedMIME, trackedTerminal)
@@ -1112,7 +1114,7 @@ func (r *dockRun) emitDeferredEOS(route *dockRoute, ctrl *genx.StreamCtrl) error
 		copyTerminalError(emitted.Ctrl, ctrl)
 	}
 	mimeType, trackedTerminal := route.trackPendingTerminal(emitted)
-	err := r.invocation.EmitTracked(route.response, emitted, func(*genx.MessageChunk) {
+	err := r.invocation.EmitTrackedWithTerminal(route.response, emitted, route.terminalControl(trackedTerminal), func(*genx.MessageChunk) {
 		route.clearPendingTerminal(mimeType, trackedTerminal)
 		r.source.ObserveOutput(source)
 	}, func(*genx.MessageChunk) {
@@ -1258,6 +1260,15 @@ func (r *dockRun) beginInputTurn(streamID string) error {
 	return nil
 }
 
+// Publication and interruption both hold ttsEmitMu. Delivery callbacks only
+// remove the pending entry by identity and never read its control fields.
+func (r *dockRoute) terminalControl(terminal *genx.MessageChunk) *genx.StreamCtrl {
+	if !r.preserveEpoch || terminal == nil {
+		return nil
+	}
+	return terminal.Ctrl
+}
+
 func (r *dockRoute) trackPendingTerminal(chunk *genx.MessageChunk) (string, *genx.MessageChunk) {
 	if r == nil || chunk == nil || !chunk.IsEndOfStream() || chunk.Ctrl == nil || chunk.Ctrl.Error != "" {
 		return "", nil
@@ -1308,10 +1319,19 @@ func (r *dockRoute) pendingTerminalInterrupts(errorText string) []*genx.MessageC
 	}
 	r.deliveryMu.Lock()
 	mimeTypes := make([]string, 0, len(r.pendingTerminal))
-	for mimeType := range r.pendingTerminal {
+	// Sorting by MIME alone can close the response before its text terminal.
+	var last string
+	for mimeType, terminal := range r.pendingTerminal {
+		if r.preserveEpoch && terminal.Ctrl.ResponseEpochEnd {
+			last = mimeType
+			continue
+		}
 		mimeTypes = append(mimeTypes, mimeType)
 	}
 	sort.Strings(mimeTypes)
+	if last != "" {
+		mimeTypes = append(mimeTypes, last)
+	}
 	interrupts := make([]*genx.MessageChunk, 0, len(mimeTypes))
 	for _, mimeType := range mimeTypes {
 		interrupt := r.pendingTerminal[mimeType].Clone()
