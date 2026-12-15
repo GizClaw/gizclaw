@@ -69,6 +69,19 @@ ChatModel uses the resolved Eino streaming interface. Text chunks are published 
 
 A chat node with a published `text/plain` output can configure `tool_start_notice` with a `tool_alias` such as `web.search` and a list of complete sentences in `messages`. The first matching invocation per model turn starts the notice concurrently with the tool. Subsequent calls in the same turn keep running without another notice. The notice text precedes the model's continuation even when the tool returns immediately. Voice workflows use the existing TTS path. A node may also configure `tool_wait_notice` for a different alias. An immediate notice ends the silent period tracked by a turn-scoped wait notice.
 
+Use `tool_wait_notice` to play a sentence while the listener waits. The first call matching `tool_alias` or an entry in `additional_tool_aliases` starts one timer. Later calls neither reset the timer nor schedule another wait notice. Each alias must be distinct and must differ from the node's `tool_start_notice` alias. Configuring a notice grants no tool permissions.
+
+The default `call` scope stops waiting when the first matching tool returns. With `turn` scope, the timer continues through later tool calls and model rounds until the node publishes reply text, returns, or is canceled. A fast reply suppresses the pending notice.
+
+```yaml
+tool_wait_notice:
+  tool_alias: litelink.call_tool.search_catalog
+  additional_tool_aliases: [web.search]
+  scope: turn
+  delay_ms: 300
+  messages: ["Let me look that up!", "I’ll check!"]
+```
+
 A host can also configure `Config.VerifyToolResponse`, receiving the actual
 `genx.ToolConversation` snapshot and final reply draft. Empty feedback accepts it;
 nonempty feedback permits at most two native-model corrections. The Transformer

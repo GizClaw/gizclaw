@@ -162,7 +162,10 @@
                   },
                   "tool_wait_notice": {
                     "tool_alias": "litelink.call_tool.search_catalog",
-                    "delay_ms": 1000,
+                    "additional_tool_aliases": [
+                      "litelink.call_tool.search_web"
+                    ],
+                    "delay_ms": 300,
                     "messages": [
                       "我先找找。"
                     ],
@@ -467,7 +470,8 @@
                 "litelink": {
                   "resources": false,
                   "tools": [
-                    "search_catalog"
+                    "search_catalog",
+                    "search_web"
                   ]
                 }
               },

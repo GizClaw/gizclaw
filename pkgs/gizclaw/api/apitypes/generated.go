@@ -3830,7 +3830,7 @@ type EinoChatModelNode struct {
 	// ToolStartNotice Publish one configured sentence concurrently with the first matching tool invocation of the model turn. The node must publish a text output.
 	ToolStartNotice *EinoToolStartNotice `json:"tool_start_notice,omitempty"`
 
-	// ToolWaitNotice Publish one configured sentence while a matching tool call remains pending. The node must publish a text output.
+	// ToolWaitNotice Start one shared timer on the first call matching any configured alias. Publish at most one sentence per turn while waiting within the selected scope. The node must publish a text output.
 	ToolWaitNotice *EinoToolWaitNotice   `json:"tool_wait_notice,omitempty"`
 	Type           EinoChatModelNodeType `json:"type"`
 }
@@ -4124,10 +4124,12 @@ type EinoToolStartNotice struct {
 	ToolAlias string   `json:"tool_alias"`
 }
 
-// EinoToolWaitNotice Publish one configured sentence while a matching tool call remains pending. The node must publish a text output.
+// EinoToolWaitNotice Start one shared timer on the first call matching any configured alias. Publish at most one sentence per turn while waiting within the selected scope. The node must publish a text output.
 type EinoToolWaitNotice struct {
-	DelayMs  int      `json:"delay_ms"`
-	Messages []string `json:"messages"`
+	// AdditionalToolAliases Other tools sharing the same timer, scope and messages. Each alias must differ from tool_alias and from any tool_start_notice alias on this node.
+	AdditionalToolAliases *[]string `json:"additional_tool_aliases,omitempty"`
+	DelayMs               int       `json:"delay_ms"`
+	Messages              []string  `json:"messages"`
 
 	// Scope call times only the first matching tool call. turn starts at the first matching tool call and keeps timing across later model rounds and tool calls until the node publishes reply text.
 	Scope     *EinoToolWaitNoticeScope `json:"scope,omitempty"`

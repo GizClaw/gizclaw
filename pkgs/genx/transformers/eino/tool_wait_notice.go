@@ -3,6 +3,7 @@ package eino
 import (
 	"context"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,13 +17,29 @@ func (notice ToolWaitNotice) valid() bool {
 	default:
 		return false
 	}
+	aliases := notice.AdditionalToolAliases
+	if aliases != nil && (len(aliases) == 0 || len(aliases) > 15) {
+		return false
+	}
+	for i, alias := range aliases {
+		if !validToolNoticeAlias(alias) || alias == notice.ToolAlias || slices.Contains(aliases[:i], alias) {
+			return false
+		}
+	}
 	return notice.Delay >= 100*time.Millisecond && notice.Delay <= 10*time.Second &&
 		validToolNotice(notice.ToolAlias, notice.Messages)
 }
 
+func (notice ToolWaitNotice) matches(alias string) bool {
+	return alias == notice.ToolAlias || slices.Contains(notice.AdditionalToolAliases, alias)
+}
+
+func validToolNoticeAlias(alias string) bool {
+	return alias != "" && alias == strings.TrimSpace(alias) && utf8.RuneCountInString(alias) <= 256
+}
+
 func validToolNotice(alias string, messages []string) bool {
-	if alias == "" || alias != strings.TrimSpace(alias) || utf8.RuneCountInString(alias) > 256 ||
-		len(messages) < 1 || len(messages) > 8 {
+	if !validToolNoticeAlias(alias) || len(messages) < 1 || len(messages) > 8 {
 		return false
 	}
 	for _, message := range messages {

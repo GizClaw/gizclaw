@@ -67,8 +67,24 @@ steps:
       /text_eos: {equals: true}
       /audio_eos: {equals: true}
       # Both text and audio must reach the peer before the model replies.
-      /first_text_ms: {minimum: 900, maximum: 2800}
-      /first_audio_ms: {minimum: 900, maximum: 2800}
+      /first_text_ms: {minimum: 250, maximum: 2800}
+      /first_audio_ms: {minimum: 250, maximum: 2800}
+  - id: one_turn_notice_across_search_tools
+    client: peer
+    timeout: 30s
+    peer_stream:
+      mode: text
+      input: Run a web search followed by a catalog search.
+      require_text: true
+      require_audio: true
+    expect:
+      # The additional alias must trigger the notice before the model requests
+      # the primary alias at 3 s. Another 3 s of silence must not trigger a repeat.
+      /first_text_ms: {minimum: 250, maximum: 2800}
+      /first_audio_ms: {minimum: 250, maximum: 2800}
+      /reply: {equals: '我先找找。 找到了。'}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
   - id: select_call
     client: peer
     rpc:

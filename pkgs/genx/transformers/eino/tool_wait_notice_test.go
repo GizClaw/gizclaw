@@ -2,7 +2,10 @@ package eino
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +16,7 @@ import (
 	"github.com/GizClaw/gizclaw-go/pkgs/genx/agentkit/audiodock"
 	"github.com/GizClaw/gizclaw-go/pkgs/genx/internal/streamkit"
 	"github.com/cloudwego/eino/schema"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 type noticeTestTTS struct{}
@@ -261,6 +265,161 @@ func TestToolWaitNoticeTurnScope(t *testing.T) {
 					t.Fatalf("calls=%d, notices=%d, texts=%q", invoked, notices, texts)
 				}
 			})
+		})
+	}
+}
+
+type searchNoticeInvoker struct {
+	delay time.Duration
+}
+
+func (searchNoticeInvoker) ResolveTools(context.Context) ([]genx.ToolDefinition, error) {
+	args := &jsonschema.Schema{Type: "object"}
+	return []genx.ToolDefinition{
+		{Name: "web_search", Alias: "web.search", Argument: args},
+		{Name: "mcp__lookup", Alias: "litelink.call_tool.search_catalog", Argument: args},
+		{Name: "music_status", Alias: "music.status", Argument: args},
+	}, nil
+}
+
+func (invoker searchNoticeInvoker) InvokeTool(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+	time.Sleep(invoker.delay)
+	return json.RawMessage("{}"), nil
+}
+
+func TestToolWaitNoticeSharedAliases(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	const cue = "我先找找。"
+	const reply = "找到了。"
+	for _, test := range []struct {
+		name   string
+		tools  []string
+		scope  ToolWaitNoticeScope
+		wait   time.Duration
+		wantAt time.Duration
+	}{
+		// Two individually fast calls must share the original deadline, in either order.
+		{"catalog first", []string{"mcp__lookup", "web_search"}, ToolWaitNoticeScopeTurn, 200 * time.Millisecond, delay},
+		{"web first", []string{"web_search", "mcp__lookup"}, ToolWaitNoticeScopeTurn, 200 * time.Millisecond, delay},
+		{"fast reply", []string{"web_search", "mcp__lookup"}, ToolWaitNoticeScopeTurn, 100 * time.Millisecond, 0},
+		{"no repeat", []string{"web_search", "mcp__lookup", "web_search"}, ToolWaitNoticeScopeTurn, time.Second, delay},
+		{"unrelated only", []string{"music_status"}, ToolWaitNoticeScopeTurn, time.Second, 0},
+		{"unrelated first", []string{"music_status", "web_search"}, ToolWaitNoticeScopeTurn, time.Second, time.Second + delay},
+		{"call ends early", []string{"web_search", "mcp__lookup"}, ToolWaitNoticeScopeCall, 200 * time.Millisecond, 0},
+		{"default counts once", []string{"web_search", "mcp__lookup"}, "", time.Second, delay},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				chat := &scriptedChatModel{}
+				for i, name := range test.tools {
+					call := schema.ToolCall{ID: fmt.Sprintf("call-%d", i), Type: "function", Function: schema.FunctionCall{Name: name, Arguments: "{}"}}
+					chat.rounds = append(chat.rounds, []*schema.Message{schema.AssistantMessage("", []schema.ToolCall{call})})
+				}
+				chat.rounds = append(chat.rounds, []*schema.Message{schema.AssistantMessage(reply, nil)})
+				config := chatConfig(&componentMapResolver{chat: chat})
+				config.ToolInvoker = searchNoticeInvoker{delay: test.wait}
+				config.Graph.Nodes[1].ChatModel.ToolWaitNotice = &ToolWaitNotice{
+					ToolAlias: "litelink.call_tool.search_catalog", AdditionalToolAliases: []string{"web.search"},
+					Delay: delay, Scope: test.scope, Messages: []string{cue},
+				}
+				transformer, err := New(t.Context(), config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer transformer.Close()
+				start := time.Now()
+				output, err := transformer.Transform(t.Context(), textInput("帮我查查"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer output.Close()
+				var text strings.Builder
+				for {
+					chunk, err := output.Next()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if part, ok := chunk.Part.(genx.Text); ok {
+						if part == cue+" " && time.Since(start) != test.wantAt {
+							t.Errorf("notice at %v, want %v", time.Since(start), test.wantAt)
+						}
+						text.WriteString(string(part))
+					}
+				}
+				want := reply
+				if test.wantAt != 0 {
+					want = cue + " " + reply
+				}
+				if text.String() != want {
+					t.Fatalf("output = %q, want %q", text.String(), want)
+				}
+			})
+		})
+	}
+}
+
+func TestToolWaitNoticeResolvesCurrentCatalog(t *testing.T) {
+	notice := &ToolWaitNotice{
+		ToolAlias: "litelink.call_tool.search_catalog", AdditionalToolAliases: []string{"web.search", "lookup"},
+		Delay: 300 * time.Millisecond, Messages: []string{"我先查查。"},
+	}
+	// Only the additional alias is granted, and its wire name differs from its alias.
+	invoker := noticeTestInvoker{alias: "web.search", einoToolInvoker: &einoToolInvoker{}}
+	_, names, _, err := einoToolCatalog(t.Context(), invoker, notice, nil)
+	if err != nil || len(names) != 1 || names[0] != "lookup" {
+		t.Fatalf("resolved waiting tools = %q, error = %v", names, err)
+	}
+	// A later round reuses the wire name for an unrelated tool. Matching a
+	// configured alias against the wire name alone would start a stale timer.
+	invoker.alias = "music.status"
+	_, names, _, err = einoToolCatalog(t.Context(), invoker, notice, nil)
+	if err != nil || len(names) != 0 {
+		t.Fatalf("resolved waiting tools after revocation = %q, error = %v", names, err)
+	}
+}
+
+func TestToolWaitNoticeAliasValidation(t *testing.T) {
+	maximum := make([]string, 15)
+	for i := range maximum {
+		maximum[i] = fmt.Sprintf("alias.%d", i)
+	}
+	for _, test := range []struct {
+		name       string
+		primary    string
+		additional []string
+		start      string
+		valid      bool
+	}{
+		{"single", "catalog", nil, "", true},
+		{"additional with separate start", "catalog", []string{"web.search"}, "other", true},
+		{"maximum", "catalog", maximum, "", true},
+		{"missing primary", "", []string{"web.search"}, "", false},
+		{"explicitly empty", "catalog", []string{}, "", false},
+		{"too many", "catalog", append(maximum, "other"), "", false},
+		{"empty alias", "catalog", []string{""}, "", false},
+		{"whitespace", "catalog", []string{" web.search"}, "", false},
+		{"too long", "catalog", []string{strings.Repeat("a", 257)}, "", false},
+		{"duplicate primary", "catalog", []string{"catalog"}, "", false},
+		{"duplicate additional", "catalog", []string{"web.search", "other", "web.search"}, "", false},
+		{"start overlaps primary", "catalog", []string{"web.search"}, "catalog", false},
+		{"start overlaps additional", "catalog", []string{"web.search"}, "web.search", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := chatConfig(&componentMapResolver{})
+			node := config.Graph.Nodes[1].ChatModel
+			node.ToolWaitNotice = &ToolWaitNotice{
+				ToolAlias: test.primary, AdditionalToolAliases: test.additional,
+				Delay: 300 * time.Millisecond, Messages: []string{"我先查查。"},
+			}
+			if test.start != "" {
+				node.ToolStartNotice = &ToolStartNotice{ToolAlias: test.start, Messages: []string{"好的。"}}
+			}
+			if err := ValidateConfig(config); (err == nil) != test.valid {
+				t.Fatalf("ValidateConfig() error = %v, want valid=%v", err, test.valid)
+			}
 		})
 	}
 }

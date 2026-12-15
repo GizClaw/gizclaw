@@ -69,6 +69,8 @@ func TestToolWaitNoticeGiztest(t *testing.T) {
 					return nil, nil, ctx.Err()
 				}
 			case "fast":
+			case "before-catalog":
+				return nil, map[string]string{"result": "catalog lookup needed"}, nil
 			default:
 				return nil, nil, fmt.Errorf("unexpected web query %q", args.Q)
 			}
@@ -137,8 +139,9 @@ func TestToolWaitNoticeGiztest(t *testing.T) {
 		fixture.mu.Lock()
 		rounds, searches := strings.Join(fixture.rounds, ","), fixture.searches
 		fixture.mu.Unlock()
-		// The web-search turns perform one delayed, one fast, and two fast calls respectively.
-		if webSearches := fixture.webSearches.Load(); rounds != "search,reply,search,reply,web,web-reply,web,web-reply,web,web-reply" || searches != 2 || webSearches != 4 {
+		// The second turn uses both search tools. The last turn calls the web tool twice.
+		const wantRounds = "search,reply,web,search,reply,search,reply,web,web-reply,web,web-reply,web,web-reply"
+		if webSearches := fixture.webSearches.Load(); rounds != wantRounds || searches != 3 || webSearches != 5 {
 			t.Fatalf("unexpected fixture traffic: rounds=%s catalog searches=%d web searches=%d", rounds, searches, webSearches)
 		}
 		t.Logf("wait notices and immediate web search audio verified; evidence: %s", directory)
@@ -169,14 +172,27 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid model request", http.StatusBadRequest)
 		return
 	}
-	answered := request.Messages[len(request.Messages)-1].Role == "tool"
+	message := request.Messages[len(request.Messages)-1]
+	last := string(message.Content)
+	answered := message.Role == "tool"
+	// Hold the model round after the quick web lookup, then request the
+	// catalog in a new round of the same turn.
+	if answered && strings.Contains(last, "catalog lookup needed") {
+		select {
+		case <-time.After(toolWaitNoticeSlowRound):
+		case <-r.Context().Done():
+			return
+		}
+		answered = false
+	}
+	web := strings.Contains(last, "web search") || strings.Contains(last, "web fixture result")
 	var mode, name string
 	for _, tool := range request.Tools {
-		if strings.HasPrefix(tool.Function.Description, "search_web from MCP source litelink") {
+		if web && strings.HasPrefix(tool.Function.Description, "search_web from MCP source litelink") {
 			mode, name = "web", tool.Function.Name
 			break
 		}
-		if strings.HasPrefix(tool.Function.Description, "search_catalog from MCP source litelink") {
+		if !web && strings.HasPrefix(tool.Function.Description, "search_catalog from MCP source litelink") {
 			mode, name = "search", tool.Function.Name
 		}
 	}
@@ -188,7 +204,7 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 	if answered {
 		reply := "查到了。"
 		if mode == "web" {
-			if !strings.Contains(string(request.Messages[len(request.Messages)-1].Content), "web fixture result") {
+			if !strings.Contains(last, "web fixture result") {
 				http.Error(w, "missing web tool result", http.StatusBadRequest)
 				return
 			}
@@ -210,8 +226,9 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 		arguments := `{"q":"小鸟飞飞"}`
 		repeatWeb := false
 		if mode == "web" {
-			last := string(request.Messages[len(request.Messages)-1].Content)
-			if strings.Contains(last, "delayed web search") {
+			if strings.Contains(last, "web search followed by a catalog search") {
+				arguments = `{"q":"before-catalog"}`
+			} else if strings.Contains(last, "delayed web search") {
 				arguments = `{"q":"delayed"}`
 			} else if strings.Contains(last, "two web searches") {
 				arguments = `{"q":"fast"}`
@@ -225,7 +242,7 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 		}
 		f.record(mode)
 		calls := []map[string]any{{
-			"index": 0, "id": "call-search", "type": "function",
+			"index": 0, "id": "call-" + mode, "type": "function",
 			"function": map[string]any{"name": name, "arguments": arguments},
 		}}
 		if repeatWeb {

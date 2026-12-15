@@ -58,8 +58,11 @@ type ToolStartNotice struct {
 // or with ToolWaitNoticeScopeTurn the remaining tool work of the turn, is pending.
 type ToolWaitNotice struct {
 	ToolAlias string
-	Delay     time.Duration
-	Messages  []string
+	// AdditionalToolAliases lists 1 to 15 other distinct aliases, or nil.
+	// The first call matching any configured alias starts the shared timer.
+	AdditionalToolAliases []string
+	Delay                 time.Duration
+	Messages              []string
 	// Scope selects the waiting period. The zero value behaves as ToolWaitNoticeScopeCall.
 	Scope ToolWaitNoticeScope
 }

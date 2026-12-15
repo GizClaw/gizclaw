@@ -509,15 +509,8 @@ func (chatModel *streamingChatModel) Generate(
 	var availabilityMessage *schema.Message
 	var content strings.Builder
 	textField := chatModel.node.Outputs["text"]
-	var noticeAlias, startAlias string
 	startNotice := chatModel.node.ChatModel.ToolStartNotice
-	if startNotice != nil {
-		startAlias = startNotice.ToolAlias
-	}
 	notice := chatModel.node.ChatModel.ToolWaitNotice
-	if notice != nil {
-		noticeAlias = notice.ToolAlias
-	}
 	noticeScheduled := false
 	startNoticeSent := false
 	// A turn-scoped notice keeps timing across later model rounds and tools
@@ -528,7 +521,7 @@ func (chatModel *streamingChatModel) Generate(
 		defer func() { _ = turnNotice.finish() }()
 	}
 	for {
-		tools, noticeTool, startTool, toolErr := einoToolCatalog(ctx, chatModel.toolInvoker, noticeAlias, startAlias)
+		tools, noticeTools, startTool, toolErr := einoToolCatalog(ctx, chatModel.toolInvoker, notice, startNotice)
 		if toolErr != nil {
 			return nil, toolErr
 		}
@@ -628,15 +621,16 @@ func (chatModel *streamingChatModel) Generate(
 				},
 			}
 			var stopNotice func() (bool, error)
-			if turnNotice != nil && noticeTool != "" && call.Function.Name == noticeTool {
-				turnNotice.start(ctx, notice.Delay, func() error {
-					return chatModel.publishToolNotice(state, textField, notice.Messages)
-				})
-			} else if turnNotice == nil && !noticeScheduled && noticeTool != "" && call.Function.Name == noticeTool {
+			if !noticeScheduled && slices.Contains(noticeTools, call.Function.Name) {
 				noticeScheduled = true
-				stopNotice = scheduleToolWaitNotice(ctx, notice.Delay, func() error {
+				publish := func() error {
 					return chatModel.publishToolNotice(state, textField, notice.Messages)
-				})
+				}
+				if turnNotice != nil {
+					turnNotice.start(ctx, notice.Delay, publish)
+				} else {
+					stopNotice = scheduleToolWaitNotice(ctx, notice.Delay, publish)
+				}
 			}
 			var onStart func() func() error
 			if !startNoticeSent && startTool != "" && call.Function.Name == startTool {

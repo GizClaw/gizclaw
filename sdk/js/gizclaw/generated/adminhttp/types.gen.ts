@@ -2762,10 +2762,14 @@ export type EinoToolStartNotice = {
 };
 
 /**
- * Publish one configured sentence while a matching tool call remains pending. The node must publish a text output.
+ * Start one shared timer on the first call matching any configured alias. Publish at most one sentence per turn while waiting within the selected scope. The node must publish a text output.
  */
 export type EinoToolWaitNotice = {
     tool_alias: string;
+    /**
+     * Other tools sharing the same timer, scope and messages. Each alias must differ from tool_alias and from any tool_start_notice alias on this node.
+     */
+    additional_tool_aliases?: Array<string>;
     delay_ms: number;
     /**
      * call times only the first matching tool call. turn starts at the first matching tool call and keeps timing across later model rounds and tool calls until the node publishes reply text.

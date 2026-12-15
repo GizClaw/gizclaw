@@ -254,7 +254,10 @@ func mapNode(public apitypes.EinoNode) (genxeino.NodeDefinition, error) {
 				return genxeino.NodeDefinition{}, fmt.Errorf("tool_wait_notice.delay_ms must be between 100 and 10000")
 			}
 			node.ChatModel.ToolWaitNotice = &genxeino.ToolWaitNotice{
-				ToolAlias: notice.ToolAlias, Delay: time.Duration(notice.DelayMs) * time.Millisecond, Messages: notice.Messages,
+				ToolAlias:             notice.ToolAlias,
+				AdditionalToolAliases: valueOrZero(notice.AdditionalToolAliases),
+				Delay:                 time.Duration(notice.DelayMs) * time.Millisecond,
+				Messages:              notice.Messages,
 			}
 			if notice.Scope != nil {
 				node.ChatModel.ToolWaitNotice.Scope = genxeino.ToolWaitNoticeScope(*notice.Scope)

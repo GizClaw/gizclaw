@@ -65,7 +65,18 @@ Prompt、ChatModel 和 Retriever 通过 Eino 原生 `AddChatTemplateNode`、`Add
 
 ChatModel 调用解析后的 Eino streaming interface。model node 直接拥有 declared text output 时，文本 chunk 会增量发布。配置 `ToolInvoker` 后，`ResolveTools` 取得的函数名、说明和 schema 会通过 Eino model option 传入；带关联 ID 的 ToolCall 按模型顺序通过 `InvokeTool(name, arguments)` 执行，native tool message 被追加后继续同一个 model node。内部 call/result 不公开输出；完成的 model turn 没有文本时，请求 `text` port 仍会失败。
 
-普通 ChatModel 节点可在已发布的 `text/plain` 输出上配置 `tool_wait_notice`。首次调用匹配的已授权工具时开始计时。达到阈值仍在等待才从候选短句选一句，沿已有文本与 TTS 流输出。短句保留显式分句边界，以便 TTS 在等待工具时启动合成。工具已返回或本轮已取消时跳过提示。工具结果与最终回复继续走原校验流程。
+普通 ChatModel 节点可在已发布的 `text/plain` 输出上配置 `tool_wait_notice`。首次调用匹配的已授权工具时开始计时。达到阈值仍在等待才从候选短句选一句，沿已有文本与 TTS 流输出。短句保留显式分句边界，以便 TTS 在等待工具时启动合成。本轮已取消时跳过提示。工具结果与最终回复继续走原校验流程。
+
+在 `additional_tool_aliases` 中列出其他工具别名，即可与 `tool_alias` 共用一个计时器和同一组候选短句。最先调用的匹配工具启动计时，后续调用不会重置计时器。各别名须互不重复，且与同一节点的 `tool_start_notice` 使用不同的别名。工具权限仍由 Workflow 授予。
+
+```yaml
+tool_wait_notice:
+  tool_alias: litelink.call_tool.search_catalog
+  additional_tool_aliases: [web.search]
+  scope: turn
+  delay_ms: 300
+  messages: ["我先找找。", "稍等哦，我查一下。"]
+```
 
 `scope` 默认为 `call`，只计时首次匹配的那次工具调用。设为 `turn` 时，计时从首次匹配的工具调用开始，跨越之后的模型轮次和其他工具调用，直到该节点发布回复文本、返回或本轮取消。这样一次快速搜索之后仍需较长工具链的回合也能得到提示。提示与回复文本串行发布：要么整句先于回复输出，要么不输出。匹配调用之前已发布回复文本时不再提示。每轮最多一句。
 

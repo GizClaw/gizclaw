@@ -11,30 +11,31 @@ import (
 	einojsonschema "github.com/eino-contrib/jsonschema"
 )
 
-func einoToolCatalog(ctx context.Context, invoker genx.ToolInvoker, waitAlias, startAlias string) ([]*schema.ToolInfo, string, string, error) {
+func einoToolCatalog(ctx context.Context, invoker genx.ToolInvoker, wait *ToolWaitNotice, start *ToolStartNotice) ([]*schema.ToolInfo, []string, string, error) {
 	if invoker == nil {
-		return nil, "", "", nil
+		return nil, nil, "", nil
 	}
 	definitions, err := toolrun.ResolveTools(ctx, invoker)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("eino: %w", err)
+		return nil, nil, "", fmt.Errorf("eino: %w", err)
 	}
 	result := make([]*schema.ToolInfo, 0, len(definitions))
-	var waitTool, startTool string
+	var waitTools []string
+	var startTool string
 	for _, definition := range definitions {
-		if waitAlias != "" && definition.Alias == waitAlias {
-			waitTool = definition.Name
+		if wait != nil && wait.matches(definition.Alias) {
+			waitTools = append(waitTools, definition.Name)
 		}
-		if startAlias != "" && definition.Alias == startAlias {
+		if start != nil && definition.Alias == start.ToolAlias {
 			startTool = definition.Name
 		}
 		encoded, err := json.Marshal(definition.Argument)
 		if err != nil {
-			return nil, "", "", fmt.Errorf("eino: encode tool %q schema: %w", definition.Name, err)
+			return nil, nil, "", fmt.Errorf("eino: encode tool %q schema: %w", definition.Name, err)
 		}
 		var params einojsonschema.Schema
 		if err := json.Unmarshal(encoded, &params); err != nil {
-			return nil, "", "", fmt.Errorf("eino: convert tool %q schema: %w", definition.Name, err)
+			return nil, nil, "", fmt.Errorf("eino: convert tool %q schema: %w", definition.Name, err)
 		}
 		result = append(result, &schema.ToolInfo{
 			Name:        definition.Name,
@@ -42,5 +43,5 @@ func einoToolCatalog(ctx context.Context, invoker genx.ToolInvoker, waitAlias, s
 			ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&params),
 		})
 	}
-	return result, waitTool, startTool, nil
+	return result, waitTools, startTool, nil
 }

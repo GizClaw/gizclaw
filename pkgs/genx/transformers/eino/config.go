@@ -628,7 +628,7 @@ func (config *normalizedConfig) validateNode(node NodeDefinition, fields map[str
 			if !validToolNotice(notice.ToolAlias, notice.Messages) {
 				return fmt.Errorf("eino: %s has invalid tool_start_notice", nodePath)
 			}
-			if wait := node.ChatModel.ToolWaitNotice; wait != nil && wait.ToolAlias == notice.ToolAlias {
+			if wait := node.ChatModel.ToolWaitNotice; wait != nil && wait.matches(notice.ToolAlias) {
 				return fmt.Errorf("eino: %s tool_start_notice and tool_wait_notice must target different tools", nodePath)
 			}
 		}
