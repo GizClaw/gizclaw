@@ -6,18 +6,18 @@ import (
 	"time"
 
 	"github.com/GizClaw/gizclaw-go/pkgs/genx"
+	"github.com/GizClaw/gizclaw-go/pkgs/genx/agentkit/audiodock"
 	genxeino "github.com/GizClaw/gizclaw-go/pkgs/genx/transformers/eino"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/apitypes"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/ai/workspace"
 	"github.com/GizClaw/gizclaw-go/pkgs/store/memory"
 )
 
-func TestEinoNamedResponseReleasesNextHistoryRead(t *testing.T) {
-	records := newTestHistoryLogStore(t)
-	history := workspace.NewHistoryStore(records, newTestObjectStore(t), "conversation")
+func newNamedHistoryTransformer(t *testing.T, history *workspace.HistoryStore) *genxeino.Transformer {
+	t.Helper()
 	transformer, err := genxeino.New(t.Context(), genxeino.Config{
 		Agent:   genxeino.AgentConfig{ID: "named-history"},
-		History: &genxeino.HistoryConfig{Store: history, Scope: "conversation", Limit: 50},
+		History: &genxeino.HistoryConfig{Store: history, Scope: history.Workspace, Limit: 50},
 		Graph: genxeino.GraphDefinition{
 			Name:    "named-history",
 			Compile: genxeino.GraphCompileConfig{PrimaryOutputMode: genxeino.PrimaryFirstOutput},
@@ -33,7 +33,14 @@ func TestEinoNamedResponseReleasesNextHistoryRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer transformer.Close()
+	t.Cleanup(func() { _ = transformer.Close() })
+	return transformer
+}
+
+func TestEinoNamedResponseReleasesNextHistoryRead(t *testing.T) {
+	records := newTestHistoryLogStore(t)
+	history := workspace.NewHistoryStore(records, newTestObjectStore(t), "conversation")
+	transformer := newNamedHistoryTransformer(t, history)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	input := genx.NewGrowableStreamBuilder((&genx.ModelContextBuilder{}).Build(), 8)
@@ -78,6 +85,102 @@ func TestEinoNamedResponseReleasesNextHistoryRead(t *testing.T) {
 	if err != nil || len(page.Entries) != 4 || page.Entries[1].Name != "rejected" || page.Entries[1].Text != "0:first" {
 		t.Fatalf("named reply History was lost: %+v, %v", page, err)
 	}
+}
+
+// Deliver the text and audio payload, leave the audio EOS pending as a
+// draining mixer would, then let AudioDock interrupt it on the next BOS.
+func TestEinoNamedReplyInterruptedDuringAudioDrain(t *testing.T) {
+	history := newTestWorkspaceHistory(t, newTestObjectStore(t))
+	transformer := newNamedHistoryTransformer(t, history)
+	dock, err := audiodock.New(audiodock.Config{
+		Agent: transformer, TTS: namedHistoryTTS{},
+		PreserveNamedOutputEpoch: true,
+		ResolveVoice:             func(context.Context, audiodock.VoiceRequest) (string, error) { return "voice/test", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	input := genx.NewGrowableStreamBuilder((&genx.ModelContextBuilder{}).Build(), 8)
+	output, err := wrapHistoryAgent(NewTransformerAgent(dock), history).Transform(ctx, input.Stream())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	stream := output.(*historyOutputStream)
+	stream.DeferOutputObservation()
+	send := func(text string) {
+		t.Helper()
+		if err := input.Add(&genx.MessageChunk{Role: genx.RoleUser, Part: genx.Text(text), Ctrl: &genx.StreamCtrl{StreamID: text, BeginOfStream: true, EndOfStream: true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func() *genx.MessageChunk {
+		t.Helper()
+		for {
+			chunk, err := stream.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if chunk.Role == genx.RoleModel {
+				return chunk
+			}
+			stream.ObserveOutput(chunk)
+		}
+	}
+	send("first")
+	var pending *genx.MessageChunk
+	for pending == nil {
+		chunk := next()
+		if _, ok := chunk.Part.(*genx.Blob); ok && chunk.IsEndOfStream() {
+			pending = chunk
+			break
+		}
+		stream.ObserveOutput(chunk)
+	}
+	if pending.Ctrl.ResponseEpoch == nil || !pending.Ctrl.ResponseEpochEnd {
+		t.Fatal("expected the first audio EOS to close its response")
+	}
+	send("second")
+	interrupted := next()
+	if !interrupted.IsEndOfStream() || interrupted.Ctrl.Error != "interrupted" || interrupted.Ctrl.ResponseEpoch != pending.Ctrl.ResponseEpoch || !interrupted.Ctrl.ResponseEpochEnd {
+		t.Fatalf("interruption lost the pending audio terminal: %+v", interrupted.Ctrl)
+	}
+	stream.AbandonOutputObservation(pending)
+	stream.ObserveOutput(interrupted)
+	var reply string
+	for {
+		chunk := next()
+		stream.ObserveOutput(chunk)
+		if text, ok := chunk.Part.(genx.Text); ok {
+			reply += string(text)
+		}
+		if chunk.Ctrl.ResponseEpochEnd {
+			break
+		}
+	}
+	if reply != "2:second" {
+		t.Fatalf("expected first input and interrupted answer in History, got %q", reply)
+	}
+}
+
+type namedHistoryTTS struct{}
+
+func (namedHistoryTTS) Transform(_ context.Context, _ string, input genx.Stream) (genx.Stream, error) {
+	for {
+		chunk, err := input.Next()
+		if err != nil {
+			return nil, err
+		}
+		if chunk.IsEndOfStream() {
+			break
+		}
+	}
+	audio := pcmOutputChunk("tts", "audio/opus", []byte{0xf8, 0xff, 0xfe}, true, "")
+	audio.Role = genx.RoleModel
+	audio.Ctrl.BeginOfStream = true
+	return historyStreamFromChunks(audio), nil
 }
 
 func TestHistoryNamedResponseEpochCompletesAllMIMEChannels(t *testing.T) {

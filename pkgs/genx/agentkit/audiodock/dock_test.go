@@ -1072,6 +1072,79 @@ func TestDockReplacementBOSInterruptsPulledUndeliveredTerminal(t *testing.T) {
 	}
 }
 
+func TestNamedOutputPendingTerminalEpoch(t *testing.T) {
+	for _, tc := range []struct {
+		name, output                         string
+		optIn, textDelivered, audioDelivered bool
+		want                                 []string
+	}{
+		{name: "both pending", output: "recommendation", optIn: true, want: []string{"text/plain", "audio/pcm"}},
+		{name: "audio pending", output: "recommendation", optIn: true, textDelivered: true, want: []string{"audio/pcm"}},
+		{name: "text pending", output: "recommendation", optIn: true, audioDelivered: true, want: []string{"text/plain"}},
+		{name: "fully delivered", output: "recommendation", optIn: true, textDelivered: true, audioDelivered: true},
+		{name: "ordinary output", output: "assistant", optIn: true, textDelivered: true, want: []string{"audio/pcm"}},
+		{name: "opted out", output: "recommendation", textDelivered: true, want: []string{"audio/pcm"}},
+		{name: "realtime", textDelivered: true, want: []string{"audio/pcm"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := streamkit.NewInvocation(t.Context(), streamkit.OutputConfig{InitialCapacity: 8})
+			inv.Output().DeferOutputObservation()
+			run := &dockRun{
+				dock:       &Dock{config: Config{PreserveNamedOutputEpoch: tc.optIn}},
+				invocation: inv,
+				routes:     make(map[string]*dockRoute),
+			}
+			epoch := genx.NewResponseEpoch("question")
+			source := &genx.MessageChunk{
+				Role: genx.RoleModel, Name: tc.output, Part: genx.Text(""),
+				Ctrl: &genx.StreamCtrl{StreamID: "reply", Label: "assistant", EndOfStream: true, ResponseEpoch: epoch, ResponseEpochEnd: true},
+			}
+			route, err := run.route(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Text closes the upstream response but the dock still has audio.
+			if !route.response.Declare("text/plain") || !route.response.Declare("audio/pcm") {
+				t.Fatal("could not declare both response channels")
+			}
+			route.deferredEOS = source
+			route.ttsRoutes["audio/pcm"] = &dockTTSRoute{begun: true}
+			run.finishRoute(route, nil)
+			for _, delivered := range []bool{tc.textDelivered, tc.audioDelivered} {
+				c, err := inv.Output().Next()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if delivered {
+					inv.Output().ObserveOutput(c)
+				} else {
+					defer inv.Output().AbandonOutputObservation(c)
+				}
+			}
+			interrupts := route.pendingTerminalInterrupts("interrupted")
+			if len(interrupts) != len(tc.want) {
+				t.Fatalf("got %d interruptions, want %v", len(interrupts), tc.want)
+			}
+			for i, c := range interrupts {
+				mime, _ := c.MIMEType()
+				if mime != tc.want[i] || c.Ctrl.Error != "interrupted" || !c.IsEndOfStream() {
+					t.Fatalf("unexpected terminal %d: %s %+v", i, mime, c.Ctrl)
+				}
+				var wantEpoch *genx.ResponseEpoch
+				if tc.optIn && tc.output == "recommendation" {
+					wantEpoch = epoch
+				}
+				if c.Ctrl.ResponseEpoch != wantEpoch || c.Ctrl.ResponseEpochEnd != (wantEpoch != nil && mime == "audio/pcm") {
+					t.Fatalf("wrong epoch or end flag on %s: %+v", mime, c.Ctrl)
+				}
+			}
+			if len(route.pendingTerminalInterrupts("interrupted")) != 0 {
+				t.Fatal("repeated interruption published a second terminal")
+			}
+		})
+	}
+}
+
 func TestDockRepeatedBOSPreservesPulledUndeliveredTextAndAudioTerminals(t *testing.T) {
 	invocation := streamkit.NewInvocation(t.Context(), streamkit.OutputConfig{InitialCapacity: 8})
 	response, err := invocation.StartResponse(streamkit.ResponseConfig{

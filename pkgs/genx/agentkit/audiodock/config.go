@@ -43,6 +43,9 @@ type Config struct {
 	// audio delivery acknowledgements to the shared TTS emitter. Use it for
 	// continuous narration with a single publisher and no speaker switching.
 	Backpressure bool
+	// PreserveNamedOutputEpoch keeps the response boundary on interrupted
+	// terminals for named outputs published under the shared assistant label.
+	PreserveNamedOutputEpoch bool
 }
 
 func normalizeConfig(config Config) (Config, error) {

@@ -398,7 +398,13 @@ func wrapAudio(
 	speechRatePercent *int,
 	backpressure bool,
 ) (genx.Transformer, error) {
-	config := audiodock.Config{Agent: core, ASR: asr, AgentAudioInput: agentAudio, Backpressure: backpressure}
+	config := audiodock.Config{
+		Agent:                    core,
+		ASR:                      asr,
+		AgentAudioInput:          agentAudio,
+		Backpressure:             backpressure,
+		PreserveNamedOutputEpoch: true,
+	}
 	defaultVoice := stringPointerValue(voice.DefaultVoice)
 	nodeVoices := map[string]string(nil)
 	if voice.NodeVoices != nil {
