@@ -16,7 +16,9 @@ Server 普通 HTTP 与可信 Edge HTTP 另行挂载公开只读的精确路径 `
 
 ## Server→设备 RPC 转发
 
-`deviceController` 在 owner 命令锁内查找 owner 的活动连接一次，在同一连接上打开独立 RPC stream，超时 5 秒；同一 owner 的命令按到达顺序串行转发。无连接返回 `409 DEVICE_OFFLINE`，超时返回 `504 DEVICE_TIMEOUT`，设备 `INVALID_PARAMS` 返回 `400 DEVICE_REJECTED`，`METHOD_NOT_FOUND` 返回 `501 DEVICE_UNSUPPORTED`，其余 RPC 错误返回脱敏的 `502 DEVICE_ERROR`。设备确认 `reboot` 后，controller 在释放命令锁前把真正回复的那条连接记为 rebooting；在该连接被替换前，后续命令直接返回 `409 DEVICE_OFFLINE`，而确认期间重连的新连接不会被误判。
+`deviceController` 在 owner 命令锁内查找 owner 的活动连接一次，在同一连接上打开独立 RPC stream，超时 5 秒；同一 owner 的命令按到达顺序串行转发。无连接返回 `409 DEVICE_OFFLINE`，超时返回 `504 DEVICE_TIMEOUT`，设备 `INVALID_PARAMS` 返回 `400 DEVICE_REJECTED`，`METHOD_NOT_FOUND` 返回 `501 DEVICE_UNSUPPORTED`，其余 RPC 错误返回脱敏的 `502 DEVICE_ERROR`。
+
+设备确认 `device.reboot`、`device.factory_reset` 或 `firmware.update` 后，控制器会拦截发往原连接的后续指令。收到本次固件升级失败的有效上报后，原连接可恢复控制。升级进度会延长等待时间，定时重启还会计入请求指定的延迟。若设备超时仍未断开，下一次控制请求只会关闭原连接并返回 `409 DEVICE_OFFLINE`。服务端不会重放该请求，设备重连后即可接收新指令。
 
 当 MHS 写入清单中的第一个扬声器时，控制器在命令锁和遥测状态锁内通过 `StatusSync.ApplyDeviceStatus` 将设备确认的音量和静音状态写入该 owner 的设备状态。`/device/status` 和增量 `/sync` 都会返回生效值。响应省略的字段保留原值，写入其他扬声器不影响这份状态。
 
