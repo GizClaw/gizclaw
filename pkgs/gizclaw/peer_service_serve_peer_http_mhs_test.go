@@ -2,6 +2,7 @@ package gizclaw
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -160,5 +161,64 @@ func TestMhsHTTPMalformedResponse(t *testing.T) {
 		if response.Code != 502 || errorCode(t, response) != deviceErrorCode {
 			t.Fatalf("%d %s", response.Code, response.Body)
 		}
+	}
+}
+
+func TestMhsSpeakerWriteUpdatesDeviceStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		id      string
+		applied *rpcpb.SpeakerHwdReadResponse
+		code    int
+		volume  int
+		muted   bool
+	}{
+		{"device adjusted volume", "speaker.front", &rpcpb.SpeakerHwdReadResponse{VolumePercent: new(uint32(10)), Muted: new(false)}, 200, 10, false},
+		{"zero volume only", "speaker.front", &rpcpb.SpeakerHwdReadResponse{VolumePercent: new(uint32(0))}, 200, 0, true},
+		{"unmute only", "speaker.front", &rpcpb.SpeakerHwdReadResponse{Muted: new(false)}, 200, 30, false},
+		{"secondary speaker", "speaker.back", &rpcpb.SpeakerHwdReadResponse{VolumePercent: new(uint32(10)), Muted: new(false)}, 200, 30, true},
+		{"invalid volume", "speaker.front", &rpcpb.SpeakerHwdReadResponse{VolumePercent: new(uint32(101)), Muted: new(false)}, 502, 30, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPeerSyncHTTPFixture(t)
+			seedRuntimeProfile(t, f.deviceHTTPFixture, f.owner, "mhs", apitypes.RuntimeProfileSpec{Mhs: &apitypes.RuntimeProfileMhs{V0: &apitypes.MhsV0Manifest{Devices: []apitypes.MhsV0Device{
+				{Id: "display.main", Hwd: "display"},
+				{Id: "speaker.front", Hwd: "speaker"},
+				{Id: "speaker.back", Hwd: "speaker"},
+			}}}})
+			_, err := f.manager.PeerRun.PutStatus(t.Context(), f.owner, apitypes.PeerStatus{Volume: new(30), Muted: new(true), BatteryPercent: new(72)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := proto.Marshal(&rpcpb.SpeakerHwdWriteResponse{Applied: tc.applied})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.manager.SetPeerUp(f.owner, newFakeDeviceConn(func(_ context.Context, req *rpcapi.RPCRequest) (*rpcapi.RPCResponse, error) {
+				return newRPCResultResponse(req.Id, &rpcpb.ClientMhsV0WriteResponse{Payload: payload}, (*rpcapi.RPCPayload).FromClientMhsV0WriteResponse)
+			}))
+
+			first := syncAs(t, f, f.a, 0)
+			body := `{"id":"` + tc.id + `","hwd":"speaker","value":{"volume_percent":12,"muted":false}}`
+			response := f.do(t, http.MethodPost, "/gizclaw/v1/device/mhs/v0/write", body)
+			if response.Code != tc.code {
+				t.Fatalf("speaker write: %d %s", response.Code, response.Body)
+			}
+			snapshot := f.do(t, http.MethodGet, "/gizclaw/v1/device/status", "")
+			raw := snapshot.Body.String()
+			status := decodeJSON[apitypes.PeerStatus](t, snapshot)
+			if snapshot.Code != http.StatusOK || status.Volume == nil || *status.Volume != tc.volume ||
+				status.Muted == nil || *status.Muted != tc.muted ||
+				status.BatteryPercent == nil || *status.BatteryPercent != 72 {
+				t.Fatalf("expected volume=%d muted=%v with preserved battery, got %d %s", tc.volume, tc.muted, snapshot.Code, raw)
+			}
+			if tc.volume != 30 || !tc.muted {
+				next := syncAs(t, f, f.a, first.timestamp)
+				var synced apitypes.PeerStatus
+				if err := json.Unmarshal(next.upserts[syncPrefix+"device/status"], &synced); err != nil || synced.Volume == nil || *synced.Volume != tc.volume || synced.Muted == nil || *synced.Muted != tc.muted {
+					t.Fatalf("incorrect volume in incremental sync: %+v, %v", synced, err)
+				}
+			}
+		})
 	}
 }
