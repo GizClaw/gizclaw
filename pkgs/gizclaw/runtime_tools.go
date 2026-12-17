@@ -109,7 +109,7 @@ func (s *runtimeDeviceSnapshot) Inspect(ctx context.Context, owner string, profi
 			return *result, nil
 		}, nil)
 		if s.methodsFailure == nil && len(s.methods.MhsV0) == 0 {
-			s.legacyH106 = control.hasLegacyH106MHS(ctx, s.owner, profile.Id)
+			s.legacyH106 = control.isLegacyH106(ctx, s.owner, profile.Id)
 		}
 	}
 	if s.methodsFailure != nil {
@@ -154,9 +154,8 @@ func (s *runtimeDeviceSnapshot) Inspect(ctx context.Context, owner string, profi
 	return toolcatalog.Availability{Online: true, Supported: true}, nil
 }
 
-// These production builds implement MHS read/write but predate instance
-// discovery. Match the opaque release label exactly, once per catalog snapshot.
-func (c *deviceController) hasLegacyH106MHS(ctx context.Context, owner giznet.PublicKey, profile string) bool {
+// Match the opaque production release label and its bound product exactly.
+func (c *deviceController) isLegacyH106(ctx context.Context, owner giznet.PublicKey, profile string) bool {
 	if c.status == nil || (profile != "h106-tiga" && profile != "h106-zero") {
 		return false
 	}
@@ -204,6 +203,7 @@ func (d *runtimeDevices) Invoke(ctx context.Context, owner string, profile apity
 	if d == nil || d.public == nil || d.public.DeviceControl == nil {
 		return nil, errors.New("device controller unavailable")
 	}
+	var reads []string
 	authorize := func(ctx context.Context) *deviceControlError {
 		current, err := d.public.DeviceControl.manager.runtimeProfileForOwner(ctx, owner)
 		if err != nil || current.Spec.Resources.Tools == nil {
@@ -214,7 +214,7 @@ func (d *runtimeDevices) Invoke(ctx context.Context, owner string, profile apity
 			return &deviceControlError{Status: http.StatusForbidden, Code: "TOOL_UNAVAILABLE", Message: "Tool binding changed"}
 		}
 		if tool.Authorize != nil {
-			if err := tool.Authorize(ctx); err != nil {
+			if err := tool.Authorize(ctx, reads...); err != nil {
 				return &deviceControlError{Status: http.StatusForbidden, Code: "TOOL_UNAVAILABLE", Message: "Tool permissions changed"}
 			}
 		}
@@ -227,7 +227,21 @@ func (d *runtimeDevices) Invoke(ctx context.Context, owner string, profile apity
 		if err := decoder.Decode(&values); err != nil {
 			return nil, err
 		}
-		result, failure := d.public.invokeClientToolForOwner(ctx, key, tool.Binding.ClientTool.Name, values, authorize)
+		name := tool.Binding.ClientTool.Name
+		resume := tool.Alias == "music.play" && name == "audioplayer.play" && len(values) == 0 &&
+			d.public.DeviceControl.isLegacyH106(ctx, key, profile.Id)
+		if resume {
+			// Only an authorized status read may supply a missing index.
+			if tool.Authorize == nil || profile.Spec.Resources.Tools == nil {
+				return nil, &toolcatalog.InvocationError{Code: "TOOL_UNAVAILABLE"}
+			}
+			status := (*profile.Spec.Resources.Tools)["music.status"].ClientTool
+			if status == nil || status.Name != "audioplayer.get" {
+				return nil, &toolcatalog.InvocationError{Code: "TOOL_UNAVAILABLE"}
+			}
+			reads = []string{"music.status"}
+		}
+		result, failure := d.public.invokeClientToolForOwner(ctx, key, name, values, authorize, resume)
 		if failure != nil {
 			return nil, &toolcatalog.InvocationError{Code: failure.Code}
 		}

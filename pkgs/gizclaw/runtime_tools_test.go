@@ -273,6 +273,114 @@ func TestRuntimeToolH106CapabilityLimits(t *testing.T) {
 	}
 }
 
+func TestRuntimeToolH106Resume(t *testing.T) {
+	const tiga = "0.12.5-prod.2+tiga-esp-v4-2"
+	const zero = "0.13.2-prod.2+zero-bk-1-0"
+	for _, tc := range []struct {
+		name, product, release, args string
+		current                      *uint32
+		state, restriction           string
+		wantReads                    int32
+		wantIndex                    *uint32
+		wantError                    bool
+	}{
+		{name: "resume Tiga", product: "h106-tiga", release: tiga, current: new(uint32(1)), wantReads: 1, wantIndex: new(uint32(1))},
+		{name: "resume Zero", product: "h106-zero", release: zero, current: new(uint32(2)), wantReads: 1, wantIndex: new(uint32(2))},
+		{name: "explicit zero", product: "h106-tiga", release: tiga, args: `{"index":0}`, current: new(uint32(2)), wantIndex: new(uint32(0))},
+		{name: "explicit next", product: "h106-zero", release: zero, args: `{"index":2}`, current: new(uint32(1)), wantIndex: new(uint32(2))},
+		{name: "fresh queue", product: "h106-tiga", release: tiga, wantReads: 1},
+		{name: "ended", product: "h106-tiga", release: tiga, current: new(uint32(2)), state: "ended", wantReads: 1},
+		{name: "unknown firmware", product: "h106-tiga", release: "0.14.0", current: new(uint32(1))},
+		{name: "other product", product: "h106-zero", release: tiga, current: new(uint32(1))},
+		{name: "no read permission", product: "h106-tiga", release: tiga, restriction: "narrow", wantError: true},
+		{name: "explicit with no read permission", product: "h106-tiga", release: tiga, restriction: "narrow", args: `{"index":1}`, wantIndex: new(uint32(1))},
+		{name: "wrong read binding", product: "h106-tiga", release: tiga, restriction: "rebind", wantError: true},
+		{name: "read revoked during RPC", product: "h106-tiga", release: tiga, current: new(uint32(1)), restriction: "revoke", wantReads: 1, wantError: true},
+		{name: "device read failed", product: "h106-tiga", release: tiga, restriction: "error", wantReads: 1, wantError: true},
+		{name: "invalid selection", product: "h106-zero", release: zero, current: new(uint32(3)), wantReads: 1, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newDeviceHTTPFixture(t)
+			chat := runtimeProfileHTTPBinding("seed-chat", "Chat")
+			all := []string{"music.play", "music.status"}
+			chat.Toolkit = &apitypes.RuntimeProfileToolSelection{ToolNames: &all}
+			read := "audioplayer.get"
+			if tc.restriction == "rebind" {
+				read = "audioplayer.playlist.get"
+			}
+			spec := apitypes.RuntimeProfileSpec{
+				Workflows: apitypes.RuntimeProfileWorkflows{"chat": chat},
+				Resources: apitypes.RuntimeProfileResources{Tools: &map[string]apitypes.RuntimeProfileToolBinding{
+					"music.play":   {I18n: chat.I18n, ClientTool: &apitypes.RuntimeProfileClientTool{Name: "audioplayer.play"}},
+					"music.status": {I18n: chat.I18n, ClientTool: &apitypes.RuntimeProfileClientTool{Name: read}},
+				}},
+			}
+			profile := seedRuntimeProfile(t, f, f.owner, tc.product, spec)
+			if _, err := f.manager.PeerRun.PutStatus(ctx, f.owner, apitypes.PeerStatus{FirmwareVersion: &tc.release}); err != nil {
+				t.Fatal(err)
+			}
+			var reads, plays atomic.Int32
+			device := newFakeToolConn(func(_ context.Context, tool rpcpb.ClientTool, req *rpcapi.RPCRequest) (*rpcapi.RPCResponse, error) {
+				switch tool {
+				case rpcpb.ClientTool_CLIENT_TOOL_AUDIOPLAYER_GET:
+					reads.Add(1)
+					if tc.restriction == "error" {
+						return rpcapi.Error{RequestID: req.Id, Code: rpcapi.StatusCodeUnimplemented}.RPCResponse(), nil
+					}
+					state := tc.state
+					if state == "" {
+						state = "stopped"
+					}
+					status := &rpcpb.AudioPlayerStatus{State: state, Repeat: "off", PlaylistLength: 3, CurrentIndex: tc.current, PlaylistRevision: 7}
+					return newRPCResultResponse(req.Id, &rpcpb.ClientDeviceAudioPlayerGetResponse{Value: status}, (*rpcapi.RPCPayload).FromClientDeviceAudioPlayerGetResponse)
+				case rpcpb.ClientTool_CLIENT_TOOL_AUDIOPLAYER_PLAY:
+					plays.Add(1)
+					params, err := req.Params.AsClientDeviceAudioPlayerPlayRequest()
+					if err != nil {
+						return nil, err
+					}
+					if (params.Index == nil) != (tc.wantIndex == nil) || tc.wantIndex != nil && params.GetIndex() != *tc.wantIndex {
+						t.Errorf("play index = %v, present = %v", params.GetIndex(), params.Index != nil)
+					}
+					status := &rpcpb.AudioPlayerStatus{State: "buffering", Repeat: "off", PlaylistLength: 3, CurrentIndex: new(params.GetIndex()), PlaylistRevision: 7}
+					return newRPCResultResponse(req.Id, &rpcpb.ClientDeviceAudioPlayerPlayResponse{Value: status}, (*rpcapi.RPCPayload).FromClientDeviceAudioPlayerPlayResponse)
+				default:
+					return nil, fmt.Errorf("unexpected player tool %v", tool)
+				}
+			})
+			invoke := device.dispatch
+			device.dispatch = func(ctx context.Context, req *rpcapi.RPCRequest) (*rpcapi.RPCResponse, error) {
+				if req.Method == rpcapi.RPCMethodClientToolV0List {
+					list := &rpcpb.ClientToolV0ListResponse{Tools: []rpcpb.ClientTool{rpcpb.ClientTool_CLIENT_TOOL_AUDIOPLAYER_PLAY, rpcpb.ClientTool_CLIENT_TOOL_AUDIOPLAYER_GET}}
+					return newRPCResultResponse(req.Id, list, (*rpcapi.RPCPayload).FromClientToolV0ListResponse)
+				}
+				return invoke(ctx, req)
+			}
+			f.manager.SetPeerUp(f.owner, device)
+			inv := agenthost.ToolkitInvoker{
+				Catalog: &toolcatalog.Catalog{Devices: &runtimeDevices{public: f.public}},
+				Owner:   func(context.Context) (string, error) { return f.owner.String(), nil },
+				Scope: func(context.Context, string) (apitypes.RuntimeProfile, []string, error) {
+					if tc.restriction == "narrow" || tc.restriction == "revoke" && reads.Load() > 0 {
+						return profile, all[:1], nil
+					}
+					return profile, all, nil
+				},
+			}
+			args := tc.args
+			if args == "" {
+				args = "{}"
+			}
+			got, err := inv.InvokeTool(ctx, "music_play", json.RawMessage(args))
+			if err != nil || strings.Contains(string(got), "device_failure") != tc.wantError || reads.Load() != tc.wantReads ||
+				(tc.wantError && plays.Load() != 0) || (!tc.wantError && (plays.Load() != 1 || !strings.Contains(string(got), "buffering"))) {
+				t.Fatalf("play result %s, %v, reads=%d plays=%d", got, err, reads.Load(), plays.Load())
+			}
+		})
+	}
+}
+
 func TestRuntimeToolQueueReauthorizesBeforeDeviceRequest(t *testing.T) {
 	for _, source := range []string{"mhs", "client_tool"} {
 		for _, change := range []string{"unchanged", "binding_removed", "profile_updated", "scope_revoked"} {
@@ -324,7 +432,7 @@ func TestRuntimeToolQueueReauthorizesBeforeDeviceRequest(t *testing.T) {
 				}
 				var allowed atomic.Bool
 				allowed.Store(true)
-				candidate := toolcatalog.Tool{Alias: "operation", Source: source, Target: target, Schema: schema, Binding: binding, Authorize: func(context.Context) error {
+				candidate := toolcatalog.Tool{Alias: "operation", Source: source, Target: target, Schema: schema, Binding: binding, Authorize: func(context.Context, ...string) error {
 					if !allowed.Load() {
 						return errors.New("Workflow scope revoked")
 					}

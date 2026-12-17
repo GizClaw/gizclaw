@@ -48,7 +48,8 @@ type Tool struct {
 	Source       string
 	Target       map[string]any
 	HTTP         *toolkit.Tool
-	Authorize    func(context.Context) error
+	// Recheck the requested tool and any read dependencies at dispatch.
+	Authorize func(context.Context, ...string) error
 	Availability
 	Available bool
 }

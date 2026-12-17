@@ -159,13 +159,21 @@ func (i *ToolkitInvoker) InvokeTool(ctx context.Context, name string, args json.
 		if rejected := i.verifyTool(ctx, tool, args); rejected != nil {
 			return rejected, nil
 		}
-		tool.Authorize = func(ctx context.Context) error {
-			current, names, err := i.Scope(ctx, owner)
-			if err != nil || current.Revision != profile.Revision || !slices.Contains(names, tool.Alias) || current.Spec.Resources.Tools == nil {
+		tool.Authorize = func(ctx context.Context, reads ...string) error {
+			current, allowed, err := i.Scope(ctx, owner)
+			if err != nil || current.Revision != profile.Revision || !slices.Contains(allowed, tool.Alias) || current.Spec.Resources.Tools == nil {
 				return errors.New("Tool permissions changed")
 			}
 			if binding, ok := (*current.Spec.Resources.Tools)[tool.Alias]; !ok || !reflect.DeepEqual(binding, tool.Binding) {
 				return errors.New("Tool binding changed")
+			}
+			for _, alias := range reads {
+				if !slices.Contains(names, alias) || !slices.Contains(allowed, alias) || profile.Spec.Resources.Tools == nil {
+					return errors.New("Tool read is not authorized")
+				}
+				if binding, ok := (*current.Spec.Resources.Tools)[alias]; !ok || !reflect.DeepEqual(binding, (*profile.Spec.Resources.Tools)[alias]) {
+					return errors.New("Tool read binding changed")
+				}
 			}
 			if tool.HTTP != nil {
 				resource, err := i.Catalog.Tools.GetToolByID(ctx, tool.HTTP.ID)
@@ -176,7 +184,7 @@ func (i *ToolkitInvoker) InvokeTool(ctx context.Context, name string, args json.
 			return nil
 		}
 		if tool.HTTP != nil {
-			return i.invokeHTTP(ctx, *tool.HTTP, args, tool.Authorize)
+			return i.invokeHTTP(ctx, *tool.HTTP, args, func(ctx context.Context) error { return tool.Authorize(ctx) })
 		}
 		result, err := i.Catalog.Devices.Invoke(ctx, owner, profile, tool, args)
 		if err != nil {

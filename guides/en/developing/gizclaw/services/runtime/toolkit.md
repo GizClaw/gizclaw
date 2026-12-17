@@ -48,6 +48,13 @@ required method and its bound Profile and last reported firmware label exactly m
 release. Any reported instance list takes precedence, including omissions and read-only limits.
 Workflow and Workspace restrictions still apply.
 
+On these same releases, a voice `music.play` request without an index reads the current
+player through the authorized `music.status` binding. If the player is stopped and still
+has a selection, playback restarts at the beginning of that track. A fresh queue without
+a selection keeps the device default. An explicit index, including zero, always wins.
+The read and play share the owner lock, connection and deadline. A failed read or a
+permission change prevents playback. Direct device-control calls retain their wire semantics.
+
 ClientTool input schemas and
 protobuf messages come from the predefined procedure registry, and arguments cannot change its
 procedure. `client.tool.v0.list` advertises installed handlers.
