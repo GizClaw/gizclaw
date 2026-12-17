@@ -323,7 +323,7 @@ func ValidateArguments(tool Tool, args json.RawMessage) error {
 		return errors.New("Tool input schema is invalid")
 	}
 	if err := resolved.Validate(value); err != nil {
-		return errors.New("Tool arguments do not match input schema")
+		return argumentError(&tool.Schema, value)
 	}
 	return nil
 }

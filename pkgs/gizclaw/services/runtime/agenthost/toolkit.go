@@ -105,7 +105,7 @@ func (i *ToolkitInvoker) InvokeTool(ctx context.Context, name string, args json.
 				continue
 			}
 			if err := toolcatalog.ValidateArguments(tool, args); err != nil {
-				return recoverableToolError("invalid_arguments", "MCP arguments do not match the tool schema"), nil
+				return mcpArgumentFeedback(ctx, tool, err), nil
 			}
 			if rejected := i.verifyTool(ctx, tool, args); rejected != nil {
 				return rejected, nil
