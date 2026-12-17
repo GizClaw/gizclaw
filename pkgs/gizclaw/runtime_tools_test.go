@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/apitypes"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcapi"
 	rpcpb "github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcproto"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/agenthost"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/toolcatalog"
 	"google.golang.org/protobuf/proto"
 )
@@ -70,6 +73,204 @@ func TestRuntimeToolPlaybackCanChangeNonzeroIndex(t *testing.T) {
 func (ctx *runtimeQueueContext) Done() <-chan struct{} {
 	ctx.once.Do(func() { close(ctx.waiting) })
 	return ctx.Context.Done()
+}
+
+func h106ChatSpec() apitypes.RuntimeProfileSpec {
+	chat := runtimeProfileHTTPBinding("seed-chat", "Chat")
+	var names []string
+	var devices []apitypes.MhsV0Device
+	tools := map[string]apitypes.RuntimeProfileToolBinding{}
+	for _, item := range []struct {
+		id, read, write, field string
+		hwd                    apitypes.MhsV0DeviceHwd
+	}{
+		{"speaker.main", "volume.get", "volume.set", "volume_percent", "speaker"},
+		{"display.main", "screen.get", "screen.brightness", "brightness_percent", "display"},
+		{"led.status", "light.get", "light.brightness", "brightness_percent", "led"},
+	} {
+		devices = append(devices, apitypes.MhsV0Device{Id: item.id, Hwd: item.hwd})
+		names = append(names, item.read, item.write)
+		tools[item.read] = apitypes.RuntimeProfileToolBinding{I18n: chat.I18n, Mhs: &apitypes.RuntimeProfileMhsTool{Id: item.id, Operation: "read"}}
+		tools[item.write] = apitypes.RuntimeProfileToolBinding{I18n: chat.I18n, Mhs: &apitypes.RuntimeProfileMhsTool{Id: item.id, Operation: "write", Fields: &[]string{item.field}}}
+	}
+	chat.Toolkit = &apitypes.RuntimeProfileToolSelection{ToolNames: &names}
+	return apitypes.RuntimeProfileSpec{
+		Workflows: apitypes.RuntimeProfileWorkflows{"chat": chat},
+		Resources: apitypes.RuntimeProfileResources{Tools: &tools},
+		Mhs:       &apitypes.RuntimeProfileMhs{V0: &apitypes.MhsV0Manifest{Devices: devices}},
+	}
+}
+
+// The old RPC registry reports methods only. Return a different applied
+// percentage to check that the caller receives the device's actual value.
+func h106ControlRPC(_ context.Context, req *rpcapi.RPCRequest) (*rpcapi.RPCResponse, error) {
+	if req.Method == rpcapi.RPCMethodClientRPCMethodsList {
+		report := &rpcpb.ClientRpcMethodsListResponse{Methods: []rpcpb.RpcMethod{
+			rpcpb.RpcMethod_RPC_METHOD_CLIENT_MHS_V0_READ, rpcpb.RpcMethod_RPC_METHOD_CLIENT_MHS_V0_WRITE,
+		}}
+		return newRPCResultResponse(req.Id, report, (*rpcapi.RPCPayload).FromClientRpcMethodsListResponse)
+	}
+	if req.Method != rpcapi.RPCMethodClientMhsV0Write {
+		return nil, fmt.Errorf("unexpected method %s", req.Method)
+	}
+	write, err := req.Params.AsClientMhsV0WriteRequest()
+	if err != nil {
+		return nil, err
+	}
+	var request, response proto.Message
+	switch {
+	case write.Id == "speaker.main" && write.Hwd == rpcpb.ClientHwd_CLIENT_HWD_SPEAKER:
+		request = &rpcpb.SpeakerHwdWriteRequest{VolumePercent: new(uint32(50))}
+		response = &rpcpb.SpeakerHwdWriteResponse{Applied: &rpcpb.SpeakerHwdReadResponse{VolumePercent: new(uint32(40))}}
+	case write.Id == "display.main" && write.Hwd == rpcpb.ClientHwd_CLIENT_HWD_DISPLAY:
+		request = &rpcpb.DisplayHwdWriteRequest{BrightnessPercent: new(uint32(50))}
+		response = &rpcpb.DisplayHwdWriteResponse{Applied: &rpcpb.DisplayHwdReadResponse{BrightnessPercent: new(uint32(40))}}
+	case write.Id == "led.status" && write.Hwd == rpcpb.ClientHwd_CLIENT_HWD_LED:
+		request = &rpcpb.LedHwdWriteRequest{BrightnessPercent: new(uint32(50))}
+		response = &rpcpb.LedHwdWriteResponse{Applied: &rpcpb.LedHwdReadResponse{BrightnessPercent: new(uint32(40))}}
+	default:
+		return nil, fmt.Errorf("unexpected write %v", write)
+	}
+	want, err := proto.Marshal(request)
+	if err != nil || !slices.Equal(write.Payload, want) {
+		return nil, fmt.Errorf("unexpected payload %x for %v", write.Payload, request)
+	}
+	payload, err := proto.Marshal(response)
+	if err != nil {
+		return nil, err
+	}
+	return newRPCResultResponse(req.Id, &rpcpb.ClientMhsV0WriteResponse{Payload: payload}, (*rpcapi.RPCPayload).FromClientMhsV0WriteResponse)
+}
+
+func TestRuntimeToolH106Chat(t *testing.T) {
+	for _, tc := range []struct{ profile, release string }{
+		{"h106-tiga", "0.12.5-prod.2+tiga-esp-v4-2"},
+		{"h106-tiga", "0.13.2-prod.2+tiga-esp-v4-2"},
+		{"h106-zero", "0.12.5-prod.2+zero-esp-v3-0"},
+		{"h106-zero", "0.13.2-prod.2+zero-esp-v3-0"},
+		{"h106-zero", "0.12.5-prod.1+zero-bk-1-0"},
+		{"h106-zero", "0.13.2-prod.2+zero-bk-1-0"},
+	} {
+		t.Run(tc.release, func(t *testing.T) {
+			ctx := t.Context()
+			f := newDeviceHTTPFixture(t)
+			profile := seedRuntimeProfile(t, f, f.owner, tc.profile, h106ChatSpec())
+			if _, err := f.manager.PeerRun.PutStatus(ctx, f.owner, apitypes.PeerStatus{FirmwareVersion: &tc.release}); err != nil {
+				t.Fatal(err)
+			}
+			device := newFakeDeviceConn(h106ControlRPC)
+			f.manager.SetPeerUp(f.owner, device)
+			var policy *apitypes.ToolkitPolicy
+			inv := agenthost.ToolkitInvoker{
+				Catalog: &toolcatalog.Catalog{Devices: &runtimeDevices{public: f.public}},
+				Owner:   func(context.Context) (string, error) { return f.owner.String(), nil },
+				Scope: func(context.Context, string) (apitypes.RuntimeProfile, []string, error) {
+					names, err := toolcatalog.Selection(profile, "chat", "seed-chat", policy)
+					return profile, names, err
+				},
+			}
+			defs, err := inv.ResolveTools(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var aliases []string
+			for _, def := range defs {
+				aliases = append(aliases, def.Alias)
+			}
+			want := []string{"light.brightness", "light.get", "screen.brightness", "screen.get", "volume.get", "volume.set"}
+			if !slices.Equal(aliases, want) || device.calls.Load() != 1 {
+				t.Fatalf("visible tools %v after %d RPCs", aliases, device.calls.Load())
+			}
+			invoke := func(name, args, expected string) {
+				t.Helper()
+				got, err := inv.InvokeTool(ctx, name, json.RawMessage(args))
+				if err != nil || !strings.Contains(string(got), expected) {
+					t.Fatalf("%s(%s) = %s, %v, want %s", name, args, got, err, expected)
+				}
+			}
+			invoke("volume_set", `{"volume_percent":50}`, `"volume_percent":40`)
+			invoke("screen_brightness", `{"brightness_percent":50}`, `"brightness_percent":40`)
+			invoke("light_brightness", `{"brightness_percent":50}`, `"brightness_percent":40`)
+			invoke("volume_set", `{"volume_percent":101}`, "invalid_arguments")
+			policy = &apitypes.ToolkitPolicy{ToolNames: &[]string{"volume.get", "volume.set"}}
+			invoke("screen_brightness", `{"brightness_percent":50}`, "unavailable")
+			if _, err := f.manager.PeerRun.PutStatus(ctx, f.owner, apitypes.PeerStatus{}); err != nil {
+				t.Fatal(err)
+			}
+			invoke("volume_set", `{"volume_percent":50}`, "unavailable")
+			// One catalog lookup, three rediscoveries and writes, two rejected
+			// calls after rediscovery. The revoked alias never contacts the Peer.
+			if got := device.calls.Load(); got != 9 {
+				t.Fatalf("unexpected RPC count %d", got)
+			}
+		})
+	}
+}
+
+func TestRuntimeToolH106CapabilityLimits(t *testing.T) {
+	const release = "0.13.2-prod.2+tiga-esp-v4-2"
+	const unknown = "instance_capability_unknown"
+	speaker := &rpcpb.MhsV0InstanceCapability{Id: "speaker.main", Hwd: rpcpb.ClientHwd_CLIENT_HWD_SPEAKER}
+	display := &rpcpb.MhsV0InstanceCapability{Id: "display.main", Hwd: rpcpb.ClientHwd_CLIENT_HWD_DISPLAY}
+	writable := &rpcpb.MhsV0InstanceCapability{Id: "speaker.main", Hwd: speaker.Hwd, WriteFields: []string{"volume_percent"}}
+	for _, tc := range []struct {
+		name             string
+		profile, version string
+		instances        []*rpcpb.MhsV0InstanceCapability
+		readOnly         bool
+		change           func(*apitypes.RuntimeProfileSpec)
+		reason           string
+	}{
+		{name: "unknown release", version: "0.13.20-prod.2+tiga-esp-v4-2", reason: unknown},
+		{name: "different build", version: "0.13.2-e2e.2+tiga-esp-v4-2", reason: unknown},
+		{name: "wrong board", profile: "h106-zero", reason: unknown},
+		{name: "other profile", profile: "other", reason: unknown},
+		{name: "no write method", readOnly: true, reason: "method_unsupported"},
+		{name: "partial", instances: []*rpcpb.MhsV0InstanceCapability{display}, reason: unknown},
+		{name: "native read only", instances: []*rpcpb.MhsV0InstanceCapability{speaker}, reason: "write_field_unsupported"},
+		{name: "duplicate", instances: []*rpcpb.MhsV0InstanceCapability{speaker, writable}, reason: "invalid_device_capabilities"},
+		{name: "native write", version: "newer", instances: []*rpcpb.MhsV0InstanceCapability{writable}},
+		{name: "other field", change: func(s *apitypes.RuntimeProfileSpec) {
+			(*s.Resources.Tools)["volume.set"].Mhs.Fields = &[]string{"volume_percent", "muted"}
+		}, reason: "write_field_unsupported"},
+		{name: "different instance", change: func(s *apitypes.RuntimeProfileSpec) {
+			s.Mhs.V0.Devices[0].Id = "speaker.other"
+			(*s.Resources.Tools)["volume.set"].Mhs.Id = "speaker.other"
+		}, reason: unknown},
+		{name: "retargeted alias", change: func(s *apitypes.RuntimeProfileSpec) {
+			(*s.Resources.Tools)["volume.set"] = (*s.Resources.Tools)["screen.brightness"]
+		}, reason: unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newDeviceHTTPFixture(t)
+			if tc.profile == "" {
+				tc.profile = "h106-tiga"
+			}
+			if tc.version == "" {
+				tc.version = release
+			}
+			if _, err := f.manager.PeerRun.PutStatus(ctx, f.owner, apitypes.PeerStatus{FirmwareVersion: &tc.version}); err != nil {
+				t.Fatal(err)
+			}
+			report := &rpcpb.ClientRpcMethodsListResponse{Methods: []rpcpb.RpcMethod{rpcpb.RpcMethod_RPC_METHOD_CLIENT_MHS_V0_READ}, MhsV0: tc.instances}
+			if !tc.readOnly {
+				report.Methods = append(report.Methods, rpcpb.RpcMethod_RPC_METHOD_CLIENT_MHS_V0_WRITE)
+			}
+			f.manager.SetPeerUp(f.owner, newFakeDeviceConn(func(_ context.Context, req *rpcapi.RPCRequest) (*rpcapi.RPCResponse, error) {
+				return newRPCResultResponse(req.Id, report, (*rpcapi.RPCPayload).FromClientRpcMethodsListResponse)
+			}))
+			profile := apitypes.RuntimeProfile{Id: tc.profile, Spec: h106ChatSpec()}
+			if tc.change != nil {
+				tc.change(&profile.Spec)
+			}
+			catalog := toolcatalog.Catalog{Devices: &runtimeDevices{public: f.public}}
+			got, err := catalog.Resolve(ctx, f.owner.String(), profile, &[]string{"volume.set"})
+			if err != nil || len(got) != 1 || got[0].Available != (tc.reason == "") || got[0].Reason != tc.reason {
+				t.Fatalf("resolution = %+v, %v, want reason %q", got, err, tc.reason)
+			}
+		})
+	}
 }
 
 func TestRuntimeToolQueueReauthorizesBeforeDeviceRequest(t *testing.T) {

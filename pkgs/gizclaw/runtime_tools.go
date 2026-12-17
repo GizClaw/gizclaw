@@ -53,6 +53,7 @@ type runtimeDeviceSnapshot struct {
 	procedureFailure *deviceControlError
 	methodsRead      bool
 	proceduresRead   bool
+	legacyH106       bool
 }
 
 func (s *runtimeDeviceSnapshot) Invoke(ctx context.Context, owner string, profile apitypes.RuntimeProfile, tool toolcatalog.Tool, args json.RawMessage) (json.RawMessage, error) {
@@ -107,6 +108,9 @@ func (s *runtimeDeviceSnapshot) Inspect(ctx context.Context, owner string, profi
 			}
 			return *result, nil
 		}, nil)
+		if s.methodsFailure == nil && len(s.methods.MhsV0) == 0 {
+			s.legacyH106 = control.hasLegacyH106MHS(ctx, s.owner, profile.Id)
+		}
 	}
 	if s.methodsFailure != nil {
 		return s.devices.inspectFailure(s.methodsFailure), nil
@@ -130,6 +134,9 @@ func (s *runtimeDeviceSnapshot) Inspect(ctx context.Context, owner string, profi
 		}
 		capability = instance
 	}
+	if s.legacyH106 {
+		capability = legacyH106Capability(tool)
+	}
 	if capability == nil {
 		return toolcatalog.Availability{Online: true, Reason: "instance_capability_unknown"}, nil
 	}
@@ -145,6 +152,48 @@ func (s *runtimeDeviceSnapshot) Inspect(ctx context.Context, owner string, profi
 		}
 	}
 	return toolcatalog.Availability{Online: true, Supported: true}, nil
+}
+
+// These production builds implement MHS read/write but predate instance
+// discovery. Match the opaque release label exactly, once per catalog snapshot.
+func (c *deviceController) hasLegacyH106MHS(ctx context.Context, owner giznet.PublicKey, profile string) bool {
+	if c.status == nil || (profile != "h106-tiga" && profile != "h106-zero") {
+		return false
+	}
+	status, err := c.status.GetStatus(ctx, owner)
+	if err != nil || status.FirmwareVersion == nil {
+		return false
+	}
+	switch *status.FirmwareVersion {
+	case "0.12.5-prod.2+tiga-esp-v4-2", "0.13.2-prod.2+tiga-esp-v4-2":
+		return profile == "h106-tiga"
+	case "0.12.5-prod.2+zero-esp-v3-0", "0.13.2-prod.2+zero-esp-v3-0",
+		"0.12.5-prod.1+zero-bk-1-0", "0.13.2-prod.2+zero-bk-1-0":
+		return profile == "h106-zero"
+	}
+	return false
+}
+
+// Only the fixed controls in the H106 chat profile have a known implementation.
+// The live RPC method, manifest HWD and requested write fields are still checked.
+func legacyH106Capability(tool toolcatalog.Tool) *rpcpb.MhsV0InstanceCapability {
+	binding := tool.Binding.Mhs
+	var hwd rpcpb.ClientHwd
+	var read, write, field string
+	switch binding.Id {
+	case "speaker.main":
+		hwd, read, write, field = rpcpb.ClientHwd_CLIENT_HWD_SPEAKER, "volume.get", "volume.set", "volume_percent"
+	case "display.main":
+		hwd, read, write, field = rpcpb.ClientHwd_CLIENT_HWD_DISPLAY, "screen.get", "screen.brightness", "brightness_percent"
+	case "led.status":
+		hwd, read, write, field = rpcpb.ClientHwd_CLIENT_HWD_LED, "light.get", "light.brightness", "brightness_percent"
+	default:
+		return nil
+	}
+	if (binding.Operation == "read" && tool.Alias == read) || (binding.Operation == "write" && tool.Alias == write) {
+		return &rpcpb.MhsV0InstanceCapability{Id: binding.Id, Hwd: hwd, WriteFields: []string{field}}
+	}
+	return nil
 }
 
 func (d *runtimeDevices) Invoke(ctx context.Context, owner string, profile apitypes.RuntimeProfile, tool toolcatalog.Tool, args json.RawMessage) (json.RawMessage, error) {
