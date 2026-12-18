@@ -8,6 +8,7 @@ import (
 
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/apitypes"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/peerhttp"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcapi"
 	rpcpb "github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcproto"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/device/mhs"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/peerresource"
@@ -88,17 +89,60 @@ func (s *peerHTTP) WriteMhsHwd(ctx context.Context, request peerhttp.WriteMhsHwd
 	if err != nil {
 		return writeMhsHwdError(invalidDeviceRequest(err.Error())), nil
 	}
-	result, controlErr := callDeviceControl(ctx, s.DeviceControl, owner, deviceControlOptions{notFoundCode: mhsHwdNotFoundCode}, func(ctx context.Context, client *rpcClient, conn net.Conn) (*rpcpb.ClientMhsV0WriteResponse, error) {
-		return client.WriteMhsHwd(ctx, conn, "client.mhs.v0.write", params)
-	}, nil)
+	var reported *rpcapi.PeerStatus
+	response, controlErr := callDeviceControl(ctx, s.DeviceControl, owner, deviceControlOptions{notFoundCode: mhsHwdNotFoundCode}, func(ctx context.Context, client *rpcClient, conn net.Conn) (*apitypes.MhsV0WriteResult, error) {
+		result, err := client.WriteMhsHwd(ctx, conn, "client.mhs.v0.write", params)
+		if err != nil {
+			return nil, err
+		}
+		value, err := mhs.WriteResponse(params, result)
+		if err != nil {
+			return nil, err
+		}
+		if params.Hwd == rpcpb.ClientHwd_CLIENT_HWD_SPEAKER {
+			reported, err = mhsSpeakerStatus(manifest, value)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &value, nil
+	}, func(ctx context.Context, _ *apitypes.MhsV0WriteResult) error {
+		if reported == nil {
+			return nil
+		}
+		_, err := s.DeviceControl.applyReportedStatus(ctx, owner, *reported)
+		return err
+	})
 	if controlErr != nil {
 		return writeMhsHwdError(controlErr), nil
 	}
-	response, err := mhs.WriteResponse(params, result)
+	return peerhttp.WriteMhsHwd200JSONResponse(*response), nil
+}
+
+// PeerStatus has one volume control. Match the first speaker in manifest
+// order used by the control app and merge only fields the device confirmed.
+func mhsSpeakerStatus(manifest apitypes.MhsV0Manifest, result apitypes.MhsV0WriteResult) (*rpcapi.PeerStatus, error) {
+	speaker, err := result.AsMhsV0SpeakerReadResult()
 	if err != nil {
-		return writeMhsHwdError(&deviceControlError{Status: http.StatusBadGateway, Code: deviceErrorCode, Message: "device returned invalid HWD payload"}), nil
+		return nil, err
 	}
-	return peerhttp.WriteMhsHwd200JSONResponse(response), nil
+	reported := rpcapi.PeerStatus{Muted: speaker.Value.Muted}
+	if volume := speaker.Value.VolumePercent; volume != nil {
+		if *volume < 0 || *volume > 100 {
+			return nil, errors.New("speaker volume_percent must be 0-100")
+		}
+		reported.Volume = new(int(*volume))
+	}
+	for _, device := range manifest.Devices {
+		if device.Hwd != apitypes.MhsV0DeviceHwdSpeaker {
+			continue
+		}
+		if device.Id == speaker.Id {
+			return &reported, nil
+		}
+		break
+	}
+	return nil, nil
 }
 
 func getMhsManifestError(e *deviceControlError) peerhttp.GetMhsManifestResponseObject {

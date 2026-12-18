@@ -21,14 +21,16 @@ import (
 )
 
 const (
-	deviceControlTimeout   = 5 * time.Second
-	deviceWifiScanTimeout  = 8 * time.Second
-	minWifiScanTimeout     = time.Second
-	maxWifiScanTimeout     = 15 * time.Second
-	maxDeviceSoundBytes    = 32
-	maxDeviceSSIDBytes     = 32
-	minWifiPassphraseBytes = 8
-	maxWifiPassphraseBytes = 63
+	deviceControlTimeout    = 5 * time.Second
+	deviceRestartGrace      = time.Minute
+	deviceUpdateIdleTimeout = 5 * time.Minute
+	deviceWifiScanTimeout   = 8 * time.Second
+	minWifiScanTimeout      = time.Second
+	maxWifiScanTimeout      = 15 * time.Second
+	maxDeviceSoundBytes     = 32
+	maxDeviceSSIDBytes      = 32
+	minWifiPassphraseBytes  = 8
+	maxWifiPassphraseBytes  = 63
 
 	// Bounds a device may not exceed in a wifi.scan tool answer. They match
 	// api/proto/rpc/nanopb.options, which only constrains the C SDK; a device
@@ -66,8 +68,12 @@ type deviceController struct {
 }
 
 type deviceControlTransition struct {
-	conn   giznet.Conn
-	reason observability.DeviceControlFailureReason
+	conn             giznet.Conn
+	reason           observability.DeviceControlFailureReason
+	startedAt        time.Time
+	rebootDelayMs    int64
+	firmwareUpdate   bool
+	previousUpdateID string
 }
 
 func newDeviceController(manager *Manager, status peertelemetry.PeerStatusStore) *deviceController {
@@ -103,37 +109,76 @@ func (c *deviceController) clock() time.Time {
 	return c.now()
 }
 
-// transitionPending reports whether a connection that acknowledged an action
-// requiring disconnect is still the owner's active connection. A replaced or
-// removed connection clears the marker.
-func (c *deviceController) transitionPending(owner giznet.PublicKey) observability.DeviceControlFailureReason {
+// The owner command lock serializes checks and changes for a single owner.
+// c.mu protects only map access, never storage, transport or manager calls.
+func (c *deviceController) transitionPending(ctx context.Context, owner giznet.PublicKey) observability.DeviceControlFailureReason {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	transition, ok := c.transitioning[owner]
+	tr, ok := c.transitioning[owner]
+	c.mu.Unlock()
 	if !ok {
 		return ""
 	}
 	current, active := c.manager.Peer(owner)
-	if active && current == transition.conn {
-		return transition.reason
+	if !active || current != tr.conn {
+		c.setTransition(owner, deviceControlTransition{})
+		return ""
 	}
-	delete(c.transitioning, owner)
-	return ""
+	if tr.reason != observability.ControlFailureRestartTransition {
+		return tr.reason
+	}
+
+	if tr.firmwareUpdate {
+		// An accepted update may fail without ever rebooting. A previous
+		// attempt or a late packet must not release a newer update.
+		lastActivity := tr.startedAt
+		if c.status != nil {
+			readCtx, cancel := context.WithTimeout(ctx, c.controlTimeout())
+			status, err := c.status.GetStatus(readCtx, owner)
+			cancel()
+			if err != nil {
+				return tr.reason
+			}
+			ota := status.Ota
+			if ota != nil && ota.UpdateId != tr.previousUpdateID &&
+				!ota.ObservedAt.Before(tr.startedAt) && !ota.ObservedAt.After(c.clock()) {
+				if ota.State == "failed" {
+					c.setTransition(owner, deviceControlTransition{})
+					return ""
+				}
+				lastActivity = ota.ObservedAt
+			}
+		}
+		if c.clock().Sub(lastActivity) < deviceUpdateIdleTimeout {
+			return tr.reason
+		}
+	} else {
+		// Avoid overflowing time.Duration for a large int64 delay_ms.
+		elapsed := c.clock().Sub(tr.startedAt)
+		if elapsed < deviceRestartGrace || (elapsed-deviceRestartGrace).Milliseconds() < tr.rebootDelayMs {
+			return tr.reason
+		}
+	}
+
+	// The expected disconnect never arrived. Retire only the connection
+	// that acknowledged the command. Never replay it or forward this request
+	// to a device that may still be resetting.
+	c.manager.SetPeerDown(owner, tr.conn)
+	_ = tr.conn.Close()
+	c.setTransition(owner, deviceControlTransition{})
+	return tr.reason
 }
 
-// markTransitioning records conn as the connection that acknowledged an action
-// requiring disconnect. Callers hold the owner command lock so a queued command
-// cannot slip through between the acknowledgement and the marker.
-func (c *deviceController) markTransitioning(owner giznet.PublicKey, conn giznet.Conn, reason observability.DeviceControlFailureReason) {
-	if conn == nil {
-		return
-	}
+func (c *deviceController) setTransition(owner giznet.PublicKey, tr deviceControlTransition) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if tr.conn == nil {
+		delete(c.transitioning, owner)
+		return
+	}
 	if c.transitioning == nil {
 		c.transitioning = make(map[giznet.PublicKey]deviceControlTransition)
 	}
-	c.transitioning[owner] = deviceControlTransition{conn: conn, reason: reason}
+	c.transitioning[owner] = tr
 }
 
 // deviceControlOptions tunes one forwarded control command.
@@ -141,11 +186,9 @@ type deviceControlOptions struct {
 	authorize func(context.Context) *deviceControlError
 	// Optional read on the same Peer under the owner lock and command
 	// deadline. Reauthorize the mutation after the read completes.
-	prepare func(context.Context, *rpcClient, net.Conn) error
-	// transitionReason records the failure reason for commands blocked on the
-	// connection that acknowledged this operation.
-	transitionReason observability.DeviceControlFailureReason
-	timeout          time.Duration
+	prepare    func(context.Context, *rpcClient, net.Conn) error
+	transition deviceControlTransition
+	timeout    time.Duration
 	// notFoundCode is the Public HTTP error code for a NOT_FOUND answer from
 	// this route. Routes that name a specific resource set it; the rest fall
 	// back to the generic code rather than borrowing another route's.
@@ -165,7 +208,7 @@ func callDeviceControl[T any](ctx context.Context, c *deviceController, owner gi
 		return nil, &deviceControlError{Status: http.StatusInternalServerError, Code: publicHTTPInternalErrorCode, Message: http.StatusText(http.StatusInternalServerError)}
 	}
 	defer release()
-	if reason := c.transitionPending(owner); reason != "" {
+	if reason := c.transitionPending(ctx, owner); reason != "" {
 		annotateControlFailure(ctx, reason)
 		return nil, deviceOfflineError()
 	}
@@ -214,12 +257,31 @@ func callDeviceControl[T any](ctx context.Context, c *deviceController, owner gi
 		return nil, failure
 	}
 	defer func() { _ = stream.Close() }()
+	tr := opts.transition
+	if tr.firmwareUpdate && c.status != nil {
+		status, err := c.status.GetStatus(callCtx, owner)
+		if err != nil {
+			return nil, internalDeviceControlError()
+		}
+		if status.Ota != nil {
+			tr.previousUpdateID = status.Ota.UpdateId
+		}
+	}
+	if tr.firmwareUpdate {
+		// The first observation can race the acknowledgement. Telemetry
+		// timestamps have millisecond precision.
+		tr.startedAt = c.clock().Truncate(time.Millisecond)
+	}
 	result, err := call(callCtx, &rpcClient{}, stream)
 	if err != nil {
 		return nil, mapDeviceControlError(err, callCtx, opts.notFoundCode)
 	}
-	if opts.transitionReason != "" {
-		c.markTransitioning(owner, target, opts.transitionReason)
+	if tr.reason != "" {
+		tr.conn = target
+		if !tr.firmwareUpdate {
+			tr.startedAt = c.clock()
+		}
+		c.setTransition(owner, tr)
 	}
 	if after != nil {
 		if err := after(ctx, result); err != nil {

@@ -33,7 +33,7 @@ curl -sS -X POST "$GIZCLAW_URL/gizclaw/v1/device/tool/v0/invoke" \
 
 A valid MHS write returns the applied HWD value. `tool/v0` invokes return a typed `result`; `wifi.scan` returns nearby networks and `wifi.connect` acknowledges the request before switching networks. Check the manifest and installed tool list before showing controls. The Server never stores, logs or echoes the Wi-Fi passphrase.
 
-When the device is offline, control routes answer `409 DEVICE_OFFLINE`; normal controls that do not answer within 5 seconds and scans that exceed their requested bound answer `504 DEVICE_TIMEOUT`; neither changes the stored status. After a `reboot` is acknowledged, control requests answer `409` until the device reconnects. A device that rejects the parameters answers `400 DEVICE_REJECTED`, and firmware without the capability answers `501 DEVICE_UNSUPPORTED`. Once the key is revoked or the device Peer is deleted, every device and contact request fails immediately.
+When the device is offline, control routes answer `409 DEVICE_OFFLINE`; normal controls that do not answer within 5 seconds and scans that exceed their requested bound answer `504 DEVICE_TIMEOUT`; neither changes the stored status. During a reboot, factory reset, or firmware update, controls can return `409`. Retry after the device reconnects or reports that the update failed. The server does not replay blocked commands. A device that rejects the parameters answers `400 DEVICE_REJECTED`, and firmware without the capability answers `501 DEVICE_UNSUPPORTED`. Once the key is revoked or the device Peer is deleted, every device and contact request fails immediately.
 
 ## SDKs
 
