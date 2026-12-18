@@ -391,6 +391,33 @@ func isRouteControlError(ctrl *genx.StreamCtrl) bool {
 	}
 }
 
+func isCanceledStreamControl(ctrl *genx.StreamCtrl) bool {
+	if ctrl == nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(ctrl.ErrorCode)) {
+	case "CANCELED", "CANCELLED", "CONTEXT_CANCELED", "CONTEXT_CANCELLED", "STREAM_CANCELED", "STREAM_CANCELLED":
+		return true
+	case "":
+		switch strings.ToLower(strings.TrimSpace(ctrl.Error)) {
+		case "canceled", "cancelled", context.Canceled.Error():
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+type peerStreamExpectedCancelError struct {
+	message string
+}
+
+var _ agenthost.ExpectedTerminalError = peerStreamExpectedCancelError{}
+
+func (e peerStreamExpectedCancelError) Error() string          { return e.message }
+func (e peerStreamExpectedCancelError) ExpectedTerminal() bool { return true }
+
 func (o peerAgentOutput) broadcastAudioAbort(audio *peerAudioRouteAggregator, cause error) error {
 	event := audio.abort(cause)
 	if event == nil {
@@ -721,6 +748,9 @@ func peerStreamEventToChunk(event *eventpb.PeerEvent) (*genx.MessageChunk, error
 			ctrl.ErrorRetryable = streamErr.GetRetryable()
 			if ctrl.Error == "" {
 				ctrl.Error = ctrl.ErrorCode
+			}
+			if isCanceledStreamControl(ctrl) {
+				ctrl.ErrorCause = peerStreamExpectedCancelError{message: ctrl.Error}
 			}
 		}
 		return peerStreamEventControlChunk(ctrl, event), nil

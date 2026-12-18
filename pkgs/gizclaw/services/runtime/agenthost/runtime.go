@@ -76,6 +76,15 @@ type RuntimeTerminalObserver interface {
 	ObserveAgentRuntimeTerminal(error)
 }
 
+// ExpectedTerminalError marks a consumer error that represents an expected
+// runtime termination (such as revoked workspace access or caller-initiated
+// cancellation) rather than an operational failure. AgentHost logs it at warn
+// level instead of error without altering runtime state transitions.
+type ExpectedTerminalError interface {
+	error
+	ExpectedTerminal() bool
+}
+
 type StreamConsumerFunc func(context.Context, genx.Stream) error
 
 func (f StreamConsumerFunc) ConsumeAgentOutput(ctx context.Context, stream genx.Stream) error {
@@ -1051,7 +1060,12 @@ func (s *Service) consume(ctx context.Context, rt *runtime) {
 		if !s.failRuntime(rt, err) {
 			return
 		}
-		s.logger().ErrorContext(ctx, "agenthost: output consumer failed", append([]any{"workspace", rt.workspace, "error", err}, probe.logAttrs()...)...)
+		attrs := append([]any{"workspace", rt.workspace, "error", err}, probe.logAttrs()...)
+		if isExpectedConsumerError(err) {
+			s.logger().WarnContext(ctx, "agenthost: output consumer failed", attrs...)
+		} else {
+			s.logger().ErrorContext(ctx, "agenthost: output consumer failed", attrs...)
+		}
 		if s.OnConsumerError != nil {
 			s.OnConsumerError(context.WithoutCancel(ctx), rt.workspace, err)
 		}
@@ -1066,6 +1080,16 @@ func (s *Service) consume(ctx context.Context, rt *runtime) {
 			s.status.WorkspaceName = &rt.workspace
 		}
 	}
+}
+
+func isExpectedConsumerError(err error) bool {
+	if _, ok := errors.AsType[genx.PublicError](err); ok {
+		return false
+	}
+	if expected, ok := errors.AsType[ExpectedTerminalError](err); ok && expected.ExpectedTerminal() {
+		return true
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 func (s *Service) failRuntime(rt *runtime, err error) bool {

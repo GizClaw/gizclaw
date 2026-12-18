@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
@@ -25,7 +27,8 @@ import (
 )
 
 const (
-	remoteWriteVersion = "0.1.0"
+	remoteWriteVersion       = "0.1.0"
+	maxRemoteWriteErrorBytes = 512
 )
 
 // PrometheusConfig configures a Prometheus remote-write/query backend.
@@ -197,11 +200,17 @@ func (s *PrometheusStore) appendRemote(ctx context.Context, samples []Sample) er
 	httpReq.Header.Set("Content-Type", "application/x-protobuf")
 	httpReq.Header.Set("Content-Encoding", "snappy")
 	httpReq.Header.Set("X-Prometheus-Remote-Write-Version", remoteWriteVersion)
-	resp, _, err := s.client.Do(ctx, httpReq)
+	// api.Client.Do reads and closes resp.Body before returning.
+	resp, respBody, err := s.client.Do(ctx, httpReq)
 	if err != nil {
 		return &prometheusOperationError{operation: "remote write request", err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if shouldIncludeRemoteWriteErrorBody(resp.StatusCode) {
+			if detail := formatRemoteWriteErrorBody(respBody); detail != "" {
+				return fmt.Errorf("metrics: remote write status %d: %s", resp.StatusCode, detail)
+			}
+		}
 		return fmt.Errorf("metrics: remote write status %d", resp.StatusCode)
 	}
 	return nil
@@ -526,6 +535,59 @@ func (e *prometheusOperationError) Error() string {
 }
 
 func (e *prometheusOperationError) Unwrap() error { return e.err }
+
+func shouldIncludeRemoteWriteErrorBody(statusCode int) bool {
+	// Auth-failure responses may echo bearer tokens or proxy credentials.
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusProxyAuthRequired:
+		return false
+	default:
+		return true
+	}
+}
+
+func formatRemoteWriteErrorBody(body []byte) string {
+	const suffix = "..."
+	var b strings.Builder
+	b.Grow(min(len(body), maxRemoteWriteErrorBytes))
+	pendingSpace := false
+	truncated := false
+	for len(body) > 0 {
+		r, size := utf8.DecodeRune(body)
+		body = body[size:]
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			if b.Len() > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		need := utf8.RuneLen(r)
+		if pendingSpace {
+			need++
+		}
+		if b.Len()+need > maxRemoteWriteErrorBytes {
+			truncated = true
+			break
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		b.WriteRune(r)
+	}
+	if !truncated {
+		return b.String()
+	}
+	text := b.String()
+	limit := maxRemoteWriteErrorBytes - len(suffix)
+	if len(text) > limit {
+		for limit > 0 && !utf8.RuneStart(text[limit]) {
+			limit--
+		}
+		text = text[:limit]
+	}
+	return strings.TrimRight(text, " ") + suffix
+}
 
 func sampleLabels(sample Sample) []prompb.Label {
 	labels := make([]prompb.Label, 0, len(sample.Labels))

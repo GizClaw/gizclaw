@@ -14,6 +14,11 @@ import (
 // Type is the Workflow driver name registered with AgentHost.
 const Type = "sfu"
 
+type expectedTerminalError string
+
+func (e expectedTerminalError) Error() string          { return string(e) }
+func (e expectedTerminalError) ExpectedTerminal() bool { return true }
+
 var (
 	// ErrNotMember reports that the Peer is not a current member of the
 	// Workspace's Social resource. Callers must fail closed.
@@ -22,7 +27,7 @@ var (
 	ErrNotBound = errors.New("sfu: workspace has no SFU binding")
 	// ErrRevoked reports that the binding generation changed or the Social
 	// resource entered retirement while the runtime was attached.
-	ErrRevoked = errors.New("sfu: workspace access revoked")
+	ErrRevoked error = expectedTerminalError("sfu: workspace access revoked")
 	// ErrDuplicateIdentity reports that the SFU disconnected this participant
 	// because the same Peer joined from another Server. The runtime must
 	// terminate without reconnecting.

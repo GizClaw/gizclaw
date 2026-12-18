@@ -2466,3 +2466,167 @@ func TestAudioPacketAuthorizationDoesNotReadDatabase(t *testing.T) {
 		t.Fatalf("stopped revision admitted packet: %v %v", allowed, err)
 	}
 }
+
+type scriptGiznetConn struct {
+	testGiznetConn
+
+	mu    sync.Mutex
+	calls int
+	write func(call int) error
+}
+
+func (c *scriptGiznetConn) Write(protocol byte, packet []byte) (int, error) {
+	if protocol != giznet.ProtocolOpusPacket {
+		return 0, errors.New("unexpected protocol")
+	}
+	c.mu.Lock()
+	c.calls++
+	call := c.calls
+	fn := c.write
+	c.mu.Unlock()
+	if err := fn(call); err != nil {
+		return 0, err
+	}
+	return len(packet), nil
+}
+
+func (c *scriptGiznetConn) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func TestPeerConnStreamMixedAudioLoopLogLevels(t *testing.T) {
+	writeFrames := func(t *testing.T, mx *pcm.Mixer, count int) {
+		t.Helper()
+		track, ctrl, err := mx.CreateTrack()
+		if err != nil {
+			t.Fatalf("CreateTrack() error = %v", err)
+		}
+		frame := make([]byte, peerConnMixerFormat.BytesInDuration(peerConnOpusFrameDuration))
+		for range count {
+			if err := track.Write(peerConnMixerFormat.DataChunk(append([]byte(nil), frame...))); err != nil {
+				t.Fatalf("track.Write() error = %v", err)
+			}
+		}
+		if err := ctrl.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite() error = %v", err)
+		}
+	}
+
+	expectedErrs := []error{
+		io.EOF,
+		giznet.ErrConnClosed,
+		net.ErrClosed,
+		giznet.ErrClosed,
+		giznet.ErrServiceMuxClosed,
+		context.Canceled,
+	}
+	for _, wantErr := range expectedErrs {
+		t.Run("expected/"+wantErr.Error(), func(t *testing.T) {
+			capture := captureSlog(t)
+			mx := pcm.NewMixer(peerConnMixerFormat)
+			t.Cleanup(func() { _ = mx.Close() })
+			writeFrames(t, mx, 2)
+			ticks := make(chan time.Time, 2)
+			ticks <- time.Now()
+			ticks <- time.Now()
+			conn := &scriptGiznetConn{write: func(int) error { return wantErr }}
+			peer := &PeerConn{Conn: conn, mixer: mx, audioPacing: ticks}
+			peer.streamMixedAudioLoop()
+			if got := conn.callCount(); got != 1 {
+				t.Fatalf("Write calls = %d, want 1", got)
+			}
+			record, attrs := onlyCapturedRecord(t, capture)
+			if record.Level != slog.LevelDebug || record.Message != "gizclaw: mixed audio stream ended" {
+				t.Fatalf("record = (%v, %q), want (DEBUG, ended)", record.Level, record.Message)
+			}
+			if gotErr, _ := attrs["error"].(error); !errors.Is(gotErr, wantErr) {
+				t.Fatalf("error attr = %v, want %v", attrs["error"], wantErr)
+			}
+		})
+	}
+
+	t.Run("retiring downgrades error and stops", func(t *testing.T) {
+		capture := captureSlog(t)
+		mx := pcm.NewMixer(peerConnMixerFormat)
+		t.Cleanup(func() { _ = mx.Close() })
+		writeFrames(t, mx, 2)
+		ticks := make(chan time.Time, 2)
+		ticks <- time.Now()
+		ticks <- time.Now()
+		var peer *PeerConn
+		writeErr := errors.New("write interrupted during retire")
+		conn := &scriptGiznetConn{write: func(int) error {
+			peer.retiring.Store(true)
+			return writeErr
+		}}
+		peer = &PeerConn{Conn: conn, mixer: mx, audioPacing: ticks}
+		peer.streamMixedAudioLoop()
+		if got := conn.callCount(); got != 1 {
+			t.Fatalf("Write calls = %d, want 1", got)
+		}
+		record, _ := onlyCapturedRecord(t, capture)
+		if record.Level != slog.LevelDebug || record.Message != "gizclaw: mixed audio stream ended" {
+			t.Fatalf("record = (%v, %q), want (DEBUG, ended)", record.Level, record.Message)
+		}
+	})
+
+	t.Run("closed downgrades error and stops", func(t *testing.T) {
+		capture := captureSlog(t)
+		mx := pcm.NewMixer(peerConnMixerFormat)
+		t.Cleanup(func() { _ = mx.Close() })
+		writeFrames(t, mx, 2)
+		ticks := make(chan time.Time, 2)
+		ticks <- time.Now()
+		ticks <- time.Now()
+		var peer *PeerConn
+		conn := &scriptGiznetConn{write: func(int) error {
+			peer.closed.Store(true)
+			return io.ErrClosedPipe
+		}}
+		peer = &PeerConn{Conn: conn, mixer: mx, audioPacing: ticks}
+		peer.streamMixedAudioLoop()
+		if got := conn.callCount(); got != 1 {
+			t.Fatalf("Write calls = %d, want 1", got)
+		}
+		record, _ := onlyCapturedRecord(t, capture)
+		if record.Level != slog.LevelDebug || record.Message != "gizclaw: mixed audio stream ended" {
+			t.Fatalf("record = (%v, %q), want (DEBUG, ended)", record.Level, record.Message)
+		}
+	})
+
+	t.Run("unexpected error logs error and retries", func(t *testing.T) {
+		capture := captureSlog(t)
+		mx := pcm.NewMixer(peerConnMixerFormat)
+		t.Cleanup(func() { _ = mx.Close() })
+		writeFrames(t, mx, 2)
+		ticks := make(chan time.Time, 2)
+		ticks <- time.Now()
+		ticks <- time.Now()
+		boom := errors.New("transient write failure")
+		conn := &scriptGiznetConn{write: func(call int) error {
+			if call == 1 {
+				return boom
+			}
+			return giznet.ErrConnClosed
+		}}
+		peer := &PeerConn{Conn: conn, mixer: mx, audioPacing: ticks}
+		peer.streamMixedAudioLoop()
+		if got := conn.callCount(); got != 2 {
+			t.Fatalf("Write calls = %d, want 2", got)
+		}
+		capture.mu.Lock()
+		records := append([]slog.Record(nil), capture.records...)
+		capture.mu.Unlock()
+		if len(records) != 2 {
+			t.Fatalf("records = %d, want 2", len(records))
+		}
+		if records[0].Level != slog.LevelError || records[0].Message != "gizclaw: mixed audio stream failed; retrying" {
+			t.Fatalf("first record = (%v, %q)", records[0].Level, records[0].Message)
+		}
+		if records[1].Level != slog.LevelDebug || records[1].Message != "gizclaw: mixed audio stream ended" {
+			t.Fatalf("second record = (%v, %q)", records[1].Level, records[1].Message)
+		}
+	})
+}
