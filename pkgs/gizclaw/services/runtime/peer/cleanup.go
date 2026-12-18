@@ -1,9 +1,11 @@
 package peer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -61,16 +63,17 @@ type PeerQuiescer interface {
 const retirementPlanVersion = 3
 
 type retirementPlan struct {
-	HomeServer        string                           `json:"home_server,omitempty"`
-	PeerFingerprint   string                           `json:"peer_fingerprint,omitempty"`
-	Version           int                              `json:"version"`
-	MarkerFingerprint string                           `json:"marker_fingerprint"`
-	Peer              apitypes.Peer                    `json:"peer"`
-	PeerRecord        []byte                           `json:"peer_record,omitempty"`
-	Social            social.PeerSnapshot              `json:"social"`
-	Workspaces        workspace.PeerRetirementSnapshot `json:"workspaces"`
-	WorkspaceIDs      []string                         `json:"workspace_ids"`
-	FriendGroupIDs    []string                         `json:"friend_group_ids"`
+	HomeServer           string                           `json:"home_server,omitempty"`
+	PeerFingerprint      string                           `json:"peer_fingerprint,omitempty"`
+	Version              int                              `json:"version"`
+	MarkerFingerprint    string                           `json:"marker_fingerprint"`
+	Peer                 apitypes.Peer                    `json:"peer"`
+	PeerRecord           []byte                           `json:"peer_record,omitempty"`
+	Social               social.PeerSnapshot              `json:"social"`
+	Workspaces           workspace.PeerRetirementSnapshot `json:"workspaces"`
+	WorkspaceIDs         []string                         `json:"workspace_ids"`
+	FriendGroupIDs       []string                         `json:"friend_group_ids"`
+	MemoryVerifiedAbsent bool                             `json:"memory_verified_absent,omitempty"`
 }
 
 type DeletionHandler struct {
@@ -136,15 +139,41 @@ func (h DeletionHandler) Handle(ctx context.Context, claim pendingdeletion.Claim
 	} else if pending {
 		return pendingdeletion.Deferred("workspace_cleanup_pending", "Peer Workspace cleanup is still completing", peerRetirementPollInterval)
 	}
-	if err := h.Memory.PurgePeerMemory(ctx, publicKey.String()); err != nil {
-		return pendingdeletion.Retryable("memory_cleanup_failed", "Peer shared memory could not be purged", err)
-	}
-	absent, err := h.Memory.PeerMemoryAbsent(ctx, publicKey.String())
-	if err != nil {
-		return pendingdeletion.Retryable("memory_verify_failed", "Peer shared memory cleanup could not be verified", err)
-	}
-	if !absent {
-		return pendingdeletion.Deferred("memory_cleanup_pending", "Peer shared memory cleanup is still completing", peerRetirementPollInterval)
+	finalPass := claim.ExecutionCount >= peerDeletionMinExecutions-1
+	if !plan.MemoryVerifiedAbsent {
+		if err := h.Memory.PurgePeerMemory(ctx, publicKey.String()); err != nil {
+			return pendingdeletion.Retryable("memory_cleanup_failed", "Peer shared memory could not be purged", err)
+		}
+		absent, err := h.Memory.PeerMemoryAbsent(ctx, publicKey.String())
+		if err != nil {
+			return pendingdeletion.Retryable("memory_verify_failed", "Peer shared memory cleanup could not be verified", err)
+		}
+		if !absent {
+			return pendingdeletion.Deferred("memory_cleanup_pending", "Peer shared memory cleanup is still completing", peerRetirementPollInterval)
+		}
+		next := plan
+		next.MemoryVerifiedAbsent = true
+		if err := h.saveRetirementProgress(ctx, claim, plan, next); err != nil {
+			return err
+		}
+		plan = next
+	} else if finalPass {
+		// Verify shared memory remains absent once before removing the RuntimeProfile binding.
+		absent, err := h.Memory.PeerMemoryAbsent(ctx, publicKey.String())
+		if err != nil {
+			return pendingdeletion.Retryable("memory_verify_failed", "Peer shared memory cleanup could not be verified", err)
+		}
+		if !absent {
+			next := plan
+			next.MemoryVerifiedAbsent = false
+			if err := h.saveRetirementProgress(ctx, claim, plan, next); err != nil {
+				return err
+			}
+			if err := h.Memory.PurgePeerMemory(ctx, publicKey.String()); err != nil {
+				return pendingdeletion.Retryable("memory_cleanup_failed", "Peer shared memory could not be purged", err)
+			}
+			return pendingdeletion.Deferred("memory_cleanup_pending", "Peer shared memory cleanup is still completing", peerRetirementPollInterval)
+		}
 	}
 	if pending, err := childDeletionPending(ctx, h.FriendGroupLookup, pendingdeletion.KindFriendGroup, plan.FriendGroupIDs); err != nil {
 		return pendingdeletion.Retryable("friend_group_verify_failed", "Peer Friend Group cleanup could not be verified", err)
@@ -268,6 +297,15 @@ func (h DeletionHandler) tryLoadOrCreatePlan(ctx context.Context, claim pendingd
 	}
 	plan.WorkspaceIDs = sortedUnique(plan.WorkspaceIDs)
 	plan.FriendGroupIDs = sortedUnique(plan.FriendGroupIDs)
+	// Retain the verified-absent memory checkpoint across hourly rescans unless
+	// late Social or Workspace inventory was discovered on this pass.
+	if prior.MemoryVerifiedAbsent &&
+		len(socialSnapshot.Contacts)+len(socialSnapshot.Friends)+len(socialSnapshot.Groups) == 0 &&
+		len(workspaceSnapshot.Workspaces) == 0 &&
+		slices.Equal(plan.WorkspaceIDs, prior.WorkspaceIDs) &&
+		slices.Equal(plan.FriendGroupIDs, prior.FriendGroupIDs) {
+		plan.MemoryVerifiedAbsent = true
+	}
 	data, err := json.Marshal(plan)
 	if err != nil {
 		return retirementPlan{}, pendingdeletion.Terminal("plan_encode_failed", "Peer retirement plan could not be encoded", err)
@@ -275,6 +313,9 @@ func (h DeletionHandler) tryLoadOrCreatePlan(ctx context.Context, claim pendingd
 	expectedPeer, err := h.expectedPlanPeer(ctx, claim.Record, len(prior.PeerRecord) != 0, raw)
 	if err != nil {
 		return retirementPlan{}, err
+	}
+	if len(previous) != 0 && bytes.Equal(previous, data) && bytes.Equal(expectedPeer, encodedPeerTombstone) {
+		return plan, nil
 	}
 	created, err := store.ApplyMutation(ctx, kv.Mutation{
 		Conditions: []kv.Condition{{Key: key, Expected: previous}, {Key: peerKey(publicKey.String()), Expected: expectedPeer}},

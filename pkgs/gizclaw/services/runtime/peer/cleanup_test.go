@@ -183,16 +183,22 @@ func claimPeerDeletion(t *testing.T, source pendingdeletion.KVSource, now time.T
 }
 
 type peerDeletionAdapters struct {
-	publicKey    string
-	sessionCalls int
-	bindingCalls int
-	quiesceCalls int
-	memoryAbsent *bool
+	publicKey         string
+	sessionCalls      int
+	bindingCalls      int
+	quiesceCalls      int
+	memoryPurgeCalls  int
+	memoryAbsentCalls int
+	memoryAbsent      *bool
 }
 
-func (*peerDeletionAdapters) PurgePeerMemory(context.Context, string) error { return nil }
+func (a *peerDeletionAdapters) PurgePeerMemory(context.Context, string) error {
+	a.memoryPurgeCalls++
+	return nil
+}
 
 func (a *peerDeletionAdapters) PeerMemoryAbsent(context.Context, string) (bool, error) {
+	a.memoryAbsentCalls++
 	if a.memoryAbsent != nil {
 		return *a.memoryAbsent, nil
 	}

@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	failedRecoveryCacheCapacity = 4096
+	failedRecoveryCacheCapacity = 65536
 	failedRecoveryRetryInitial  = 30 * time.Second
 	failedRecoveryRetryMax      = 30 * time.Minute
+	failedRecoveryTerminalDelay = 6 * time.Hour
 )
 
 type failedRecoveryKey struct {
@@ -85,6 +86,26 @@ func (b *failedRecoveryBackoff) begin(task Task, now time.Time) *failedRecoveryP
 	return probe
 }
 
+// isDeferred reports whether an unchanged failed observation is already running
+// or still inside its backoff window so scanners can skip dispatching it.
+func (b *failedRecoveryBackoff) isDeferred(task Task, now time.Time) bool {
+	key := failedRecoveryKey{source: task.Source, deletionID: task.Record.DeletionID}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	previous := b.entries[key]
+	if previous == nil {
+		return false
+	}
+	if previous.inFlight {
+		return true
+	}
+	if !sameFailedObservation(previous.observed, task) || !now.Before(previous.next) {
+		return false
+	}
+	b.order.MoveToFront(previous.element)
+	return true
+}
+
 func (b *failedRecoveryBackoff) shouldWarn(probe *failedRecoveryProbe, code string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -96,11 +117,23 @@ func (b *failedRecoveryBackoff) shouldWarn(probe *failedRecoveryProbe, code stri
 }
 
 func (b *failedRecoveryBackoff) end(probe *failedRecoveryProbe, now time.Time, retained bool) {
-	// The reservation owns failures until end publishes inFlight=false.
+	b.finish(probe, now, retained, false)
+}
+
+func (b *failedRecoveryBackoff) endTerminal(probe *failedRecoveryProbe, now time.Time) {
+	b.finish(probe, now, true, true)
+}
+
+func (b *failedRecoveryBackoff) finish(probe *failedRecoveryProbe, now time.Time, retained, terminal bool) {
+	// The reservation owns failures until finish publishes inFlight=false.
 	// Generate jitter before taking the shared cache lock.
 	var delay time.Duration
 	if retained {
-		delay = retryDelay(failedRecoveryRetryInitial, failedRecoveryRetryMax, probe.failures+1)
+		if terminal {
+			delay = retryDelay(failedRecoveryTerminalDelay, failedRecoveryTerminalDelay, 1)
+		} else {
+			delay = retryDelay(failedRecoveryRetryInitial, failedRecoveryRetryMax, probe.failures+1)
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

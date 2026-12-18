@@ -52,10 +52,15 @@ func (p *Processor) scanFailedRecovery(ctx context.Context, source Source, dispa
 		p.observe(source.Name(), "", "", "", "recovery_scan_error")
 		return false
 	}
+	now := p.now().UTC()
 	for _, task := range tasks {
 		if err := ValidateTask(task); err != nil || task.Source != source.Name() || task.Status != StatusFailed || !kinds[task.Record.Kind] {
 			p.observe(source.Name(), "", "", "", "recovery_scan_error")
 			return false
+		}
+		if p.failedProbes.isDeferred(task, now) {
+			p.failedCursors[source.Name()] = failedRecoveryCursor{createdAt: task.Record.DeletedAt, deletionID: task.Record.DeletionID}
+			continue
 		}
 		observed := task
 		item := dispatchItem{source: source, ref: Reference{Source: task.Source, DeletionID: task.Record.DeletionID, MarkerFingerprint: task.MarkerFingerprint}, failed: &observed}
@@ -104,7 +109,14 @@ func (p *Processor) recoverFailed(ctx context.Context, item dispatchItem) (Task,
 		return Task{}, false
 	}
 	retained := true
-	defer func() { p.failedProbes.end(probe, p.now().UTC(), retained) }()
+	terminal := false
+	defer func() {
+		if retained && terminal {
+			p.failedProbes.endTerminal(probe, p.now().UTC())
+			return
+		}
+		p.failedProbes.end(probe, p.now().UTC(), retained)
+	}()
 	p.observe(current.Source, current.Record.Kind, current.Status, current.Phase, "recovery_probe")
 	eligible, err := callFailedRecovery(probeCtx, policy, current)
 	if err != nil {
@@ -112,7 +124,9 @@ func (p *Processor) recoverFailed(ctx context.Context, item dispatchItem) (Task,
 			p.observe(current.Source, current.Record.Kind, current.Status, current.Phase, "recovery_rejected")
 			code := "recovery_probe_failed"
 			if outcome, ok := errors.AsType[*OutcomeError](err); ok {
-				code = normalizeOutcome(outcome).Code
+				normalized := normalizeOutcome(outcome)
+				code = normalized.Code
+				terminal = normalized.Class == OutcomeTerminal
 			}
 			if p.failedProbes.shouldWarn(probe, code) {
 				slog.WarnContext(probeCtx, "pending deletion: automatic recovery rejected",
