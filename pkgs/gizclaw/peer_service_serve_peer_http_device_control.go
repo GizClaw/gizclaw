@@ -139,6 +139,9 @@ func (c *deviceController) markTransitioning(owner giznet.PublicKey, conn giznet
 // deviceControlOptions tunes one forwarded control command.
 type deviceControlOptions struct {
 	authorize func(context.Context) *deviceControlError
+	// Optional read on the same Peer under the owner lock and command
+	// deadline. Reauthorize the mutation after the read completes.
+	prepare func(context.Context, *rpcClient, net.Conn) error
 	// transitionReason records the failure reason for commands blocked on the
 	// connection that acknowledged this operation.
 	transitionReason observability.DeviceControlFailureReason
@@ -149,7 +152,7 @@ type deviceControlOptions struct {
 	notFoundCode string
 }
 
-// callDeviceControl serializes one control RPC for owner and maps transport,
+// callDeviceControl serializes one control operation for owner and maps transport,
 // timeout, and device RPC errors onto the Public HTTP error contract. after
 // runs on success while the owner command lock is still held, so response
 // write-back cannot interleave with a later command for the same owner.
@@ -180,18 +183,37 @@ func callDeviceControl[T any](ctx context.Context, c *deviceController, owner gi
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	stream, err := target.Dial(ServicePeerRPC)
-	if err != nil {
-		failure := mapDeviceControlError(fmt.Errorf("dial peer rpc: %w", err), callCtx, opts.notFoundCode)
-		annotateControlFailure(ctx, observability.ControlFailureRPCDial)
+	open := func() (net.Conn, *deviceControlError) {
+		stream, err := target.Dial(ServicePeerRPC)
+		if err != nil {
+			failure := mapDeviceControlError(fmt.Errorf("dial peer rpc: %w", err), callCtx, opts.notFoundCode)
+			annotateControlFailure(ctx, observability.ControlFailureRPCDial)
+			return nil, failure
+		}
+		if opts.authorize != nil {
+			if failure := opts.authorize(callCtx); failure != nil {
+				_ = stream.Close()
+				return nil, failure
+			}
+		}
+		return stream, nil
+	}
+	if opts.prepare != nil {
+		read, failure := open()
+		if failure != nil {
+			return nil, failure
+		}
+		err = opts.prepare(callCtx, &rpcClient{}, read)
+		_ = read.Close()
+		if err != nil {
+			return nil, mapDeviceControlError(err, callCtx, opts.notFoundCode)
+		}
+	}
+	stream, failure := open()
+	if failure != nil {
 		return nil, failure
 	}
 	defer func() { _ = stream.Close() }()
-	if opts.authorize != nil {
-		if failure := opts.authorize(callCtx); failure != nil {
-			return nil, failure
-		}
-	}
 	result, err := call(callCtx, &rpcClient{}, stream)
 	if err != nil {
 		return nil, mapDeviceControlError(err, callCtx, opts.notFoundCode)

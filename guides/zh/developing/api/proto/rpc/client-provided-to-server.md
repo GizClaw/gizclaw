@@ -113,4 +113,4 @@ Server 在打开 RPC stream 前验证 Peer HTTP 的有类型参数。设备离�
 
 ## 运行时 Tool 能力声明
 
-`client.rpc.methods.list` 的 `mhs_v0` 是可选的实际实例能力列表，每项固定 `id/hwd` 和设备实现的 `write_fields`。未提供实例能力时，运行时目录显示未知，不从通用 HWD Schema 推断支持。Go SDK 使用 `DeviceControlHandlers.MhsCapabilities` 生成该列表；每次解析按 family 查询一次。`client.mhs.v0.read` 的可选 `write_capabilities` 同样只声明当前实例实际可写字段。模型执行前重新授权及发现，设备自身仍需验证参数与安全限制。
+`client.rpc.methods.list` 的 `mhs_v0` 是可选的实际实例能力列表，每项固定 `id/hwd` 和设备实现的 `write_fields`。缺少实例能力时，[运行时目录](/zh/developing/gizclaw/services/runtime/toolkit) 默认显示未知，仅对已验证的旧固件提供有限兼容。Go SDK 使用 `DeviceControlHandlers.MhsCapabilities` 生成该列表，每次解析按 family 查询一次。`client.mhs.v0.read` 的可选 `write_capabilities` 同样只声明当前实例实际可写字段。模型执行前重新授权及发现，设备自身仍需验证参数与安全限制。

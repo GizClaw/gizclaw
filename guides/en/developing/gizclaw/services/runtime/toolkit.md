@@ -38,8 +38,24 @@ and credentials are private implementation details.
 MHS binds one current-Peer manifest instance and resolves its HWD. Models cannot supply id/hwd.
 Write parameters come from the existing HWD contract and are restricted to explicitly selected
 fields. `client.rpc.methods.list.mhs_v0` advertises actual instances and writable fields through
-`DeviceControlHandlers.MhsCapabilities`. Generic HWD fields do not establish implementation support;
-missing capability information stays unknown and prevents injection. ClientTool input schemas and
+`DeviceControlHandlers.MhsCapabilities`. Generic HWD fields do not establish implementation support.
+By default the catalog marks missing capabilities as unknown and omits those tools from the model.
+
+Some H106 Tiga and Zero production builds of 0.12.5 and 0.13.2 implement hardware controls but
+report only RPC methods. When the instance list is empty, the catalog recognizes the fixed speaker
+volume, display brightness and status LED brightness controls if the live device reports the
+required method and its bound Profile and last reported firmware label exactly match a verified
+release. Any reported instance list takes precedence, including omissions and read-only limits.
+Workflow and Workspace restrictions still apply.
+
+On these same releases, a voice `music.play` request without an index reads the current
+player through the authorized `music.status` binding. If the player is stopped and still
+has a selection, playback restarts at the beginning of that track. A fresh queue without
+a selection keeps the device default. An explicit index, including zero, always wins.
+The read and play share the owner lock, connection and deadline. A failed read or a
+permission change prevents playback. Direct device-control calls retain their wire semantics.
+
+ClientTool input schemas and
 protobuf messages come from the predefined procedure registry, and arguments cannot change its
 procedure. `client.tool.v0.list` advertises installed handlers.
 

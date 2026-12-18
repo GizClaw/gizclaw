@@ -96,7 +96,7 @@ The Server validates typed Peer HTTP arguments before opening an RPC stream. Off
 
 ## Explicit runtime Tool capabilities
 
-`client.rpc.methods.list.mhs_v0` optionally reports concrete `id/hwd` instances and supported `write_fields`. The Go SDK obtains this from `DeviceControlHandlers.MhsCapabilities`. Missing information is unknown; a generic HWD field never proves hardware support. `client.mhs.v0.read.write_capabilities` can report writable fields for the returned instance. Device handlers still validate their own safety constraints.
+`client.rpc.methods.list.mhs_v0` optionally reports concrete `id/hwd` instances and supported `write_fields`. The Go SDK obtains this from `DeviceControlHandlers.MhsCapabilities`. The [runtime catalog](/en/developing/gizclaw/services/runtime/toolkit) treats missing capabilities as unknown by default and provides limited compatibility for verified legacy builds. `client.mhs.v0.read.write_capabilities` can report writable fields for the returned instance. Device handlers still validate their own safety constraints.
 
 ## Binary Lua application upload
 

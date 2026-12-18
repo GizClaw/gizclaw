@@ -48,7 +48,8 @@ type Tool struct {
 	Source       string
 	Target       map[string]any
 	HTTP         *toolkit.Tool
-	Authorize    func(context.Context) error
+	// Recheck the requested tool and any read dependencies at dispatch.
+	Authorize func(context.Context, ...string) error
 	Availability
 	Available bool
 }
@@ -322,7 +323,7 @@ func ValidateArguments(tool Tool, args json.RawMessage) error {
 		return errors.New("Tool input schema is invalid")
 	}
 	if err := resolved.Validate(value); err != nil {
-		return errors.New("Tool arguments do not match input schema")
+		return argumentError(&tool.Schema, value)
 	}
 	return nil
 }

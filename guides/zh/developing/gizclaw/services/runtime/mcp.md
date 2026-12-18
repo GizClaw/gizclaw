@@ -85,6 +85,11 @@ When a Workflow uses `toolkit.verification_model`, remote tool calls also pass
 that verifier; remote read-only hints do not bypass it. Resource reads are
 read-only operations.
 
+模型提交的 MCP 参数未通过校验时，AgentHost 返回可恢复的 `invalid_arguments`。
+对于合法的 JSON 对象，反馈会列出缺少的顶层必填参数和 schema 明确禁止的参数，
+每类最多显示六个安全字段名。反馈不包含参数值或校验器原始错误。
+同一轮中出现相同的字段错误时，反馈会要求模型停止重复调用。修正后的调用仍需重新校验和授权。
+
 Resources and tools enter the existing ChatModel ToolCall continuation. They
 are not automatically inserted into prompts and do not execute from structured
 output nodes. Resource subscriptions and MCP prompts are not part of this
@@ -128,6 +133,8 @@ The harness runs three independent Giztest stories:
   never receives its expected playlist. Assertions compare the complete actual
   arguments and device readback with that reference, including every URL, title,
   and source ID; a single episode, omission, reordering, or duplicate fails.
+  模型在同一个 Workspace 收到《动物律动》的点播请求后，必须替换原来的《三国》队列，
+  按目录顺序加入全部八首歌，并从第一首开始播放。测试会独立读取设备队列和播放状态。
 
 Set `GIZCLAW_MCP_EVIDENCE` to an ignored output directory to retain the redacted
 JSON report and runner log. The default is a temporary directory. Live execution

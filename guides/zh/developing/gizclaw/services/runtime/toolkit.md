@@ -75,8 +75,19 @@ MHS binding 固定当前 Peer manifest 中的实例 ID；manifest 决定 HWD，�
 
 `client.rpc.methods.list` 的 `mhs_v0` 返回设备明确实现的实例及 `write_fields`；SDK 的
 `MhsCapabilities` provider 负责报告真实实现。通用 display Schema 中有 `enabled` 不代表
-当前硬件支持写它。未报告能力的旧设备显示能力未知，其 inner Tool 不注入模型。
+当前硬件支持写它。设备缺少实例能力时，目录默认标为未知，模型看不到对应工具。
 `client.mhs.v0.read` 也可携带 `write_capabilities`，供设备调用方检查具体读写能力。
+
+H106 Tiga 和 Zero 的部分 0.12.5、0.13.2 生产固件实现了硬件读写，只上报通用方法。
+当实例列表为空、当前设备上报了对应方法，且绑定的 Profile 和设备最近上报的完整固件版本
+与已验证的发布版本精确匹配时，目录可识别扬声器音量、屏幕亮度和状态灯亮度的固定读写工具。
+只要设备上报了任一实例，目录就完全采用设备声明，保留缺项和只读限制。Workflow 和 Workspace
+原有的授权范围始终生效。
+
+这些版本收到未指定曲目序号的语音 `music.play` 请求时，服务端通过已授权的 `music.status`
+读取当前播放状态。若播放器已停止且保留了选中曲目，则从该曲开头重新播放。新队列没有选中曲目时，
+沿用设备默认行为。显式指定的序号（包括 0）始终优先。读取和播放共用设备锁、连接和超时时限。
+读取失败或权限失效时不会发送播放指令。直接调用设备控制接口的行为保持不变。
 
 ClientTool binding 固定一个注册表程序名，input schema 来自同一嵌入契约。程序 enum
 选择对应 protobuf 请求与响应；参数不能更换底层程序。`client.tool.v0.list` 只报告设备

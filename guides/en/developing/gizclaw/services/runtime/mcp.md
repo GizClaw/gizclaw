@@ -85,6 +85,13 @@ When a Workflow uses `toolkit.verification_model`, remote tool calls also pass
 that verifier; remote read-only hints do not bypass it. Resource reads are
 read-only operations.
 
+When MCP arguments fail validation, AgentHost returns a recoverable
+`invalid_arguments` result. For well-formed objects it lists missing top-level
+requirements and fields forbidden by the schema, up to six safe names per group.
+Argument values and raw validator messages stay private. A repeated mismatch in
+the current turn prompts the model to stop retrying. Corrected calls still pass
+through validation and authorization.
+
 Resources and tools enter the existing ChatModel ToolCall continuation. They
 are not automatically inserted into prompts and do not execute from structured
 output nodes. Resource subscriptions and MCP prompts are not part of this
@@ -128,6 +135,9 @@ The harness runs three independent Giztest stories:
   never receives its expected playlist. Assertions compare the complete actual
   arguments and device readback with that reference, including every URL, title,
   and source ID; a single episode, omission, reordering, or duplicate fails.
+  A follow-up request for Animal Dance in the same Workspace must replace
+  Three Kingdoms with all eight tracks in catalog order and start at track one.
+  Device readback checks the new playlist revision and player state.
 
 Set `GIZCLAW_MCP_EVIDENCE` to an ignored output directory to retain the redacted
 JSON report and runner log. The default is a temporary directory. Live execution

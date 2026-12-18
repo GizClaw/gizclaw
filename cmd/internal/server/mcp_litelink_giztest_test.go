@@ -88,7 +88,7 @@ func TestLiteLinkMCPMusicGiztest(t *testing.T) {
 		if err := json.Unmarshal(data, &report); err != nil {
 			t.Fatal(err)
 		}
-		expected := map[string]int{"mcp-litelink.seed-lite-music": 14, "mcp-litelink.seed-lite-music-clarification": 17, "mcp-litelink.seed-lite-three-kingdoms-album": 15}
+		expected := map[string]int{"mcp-litelink.seed-lite-music": 14, "mcp-litelink.seed-lite-music-clarification": 17, "mcp-litelink.seed-lite-three-kingdoms-album": 21}
 		if report.Status != "passed" || len(report.Tasks) != len(expected) {
 			t.Fatalf("unexpected live report: %s", data)
 		}
@@ -116,24 +116,39 @@ func liveLiteLinkAlbumReference(t *testing.T, ctx context.Context) string {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	result, err := client.CallTool(ctx, "get_album", json.RawMessage(`{"album_id":"history.three-kingdoms","lang":"zh-CN"}`))
-	if err != nil {
-		t.Fatal(err)
+	references := map[string]map[string]any{}
+	for _, album := range []struct {
+		path, id string
+		revision int
+	}{
+		{"/album-reference", "history.three-kingdoms", 2},
+		{"/animal-dance-reference", "music.animal-dance", 3},
+	} {
+		args, err := json.Marshal(map[string]string{"album_id": album.id, "lang": "zh-CN"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := client.CallTool(ctx, "get_album", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.IsError {
+			t.Fatalf("LiteLink rejected the independent reference query for %s", album.id)
+		}
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reference, err := liteLinkAlbumReference(data, album.id, album.revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		references[album.path] = reference
+		t.Logf("independent LiteLink album reference: id=%s episodes=%d", album.id, reference["count"])
 	}
-	if result.IsError {
-		t.Fatal("LiteLink rejected the independent album reference query")
-	}
-	data, err := json.Marshal(result.StructuredContent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reference, err := liteLinkAlbumReference(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("independent LiteLink album reference: id=%s episodes=%d", reference["album_id"], reference["count"])
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/album-reference" {
+		reference, ok := references[r.URL.Path]
+		if r.Method != http.MethodGet || !ok {
 			http.NotFound(w, r)
 			return
 		}
@@ -148,7 +163,7 @@ func liveLiteLinkAlbumReference(t *testing.T, ctx context.Context) string {
 
 // liteLinkAlbumReference derives an independent ordered playback expectation
 // from the deployed catalog. The model never receives this reference object.
-func liteLinkAlbumReference(data []byte) (map[string]any, error) {
+func liteLinkAlbumReference(data []byte, expectedID string, revision int) (map[string]any, error) {
 	var album struct {
 		ID        string `json:"id"`
 		WorkCount int    `json:"work_count"`
@@ -163,8 +178,8 @@ func liteLinkAlbumReference(data []byte) (map[string]any, error) {
 	if err := json.Unmarshal(data, &album); err != nil {
 		return nil, err
 	}
-	if album.ID != "history.three-kingdoms" || len(album.Works) < 2 || len(album.Works) > rpcapi.MaxAudioPlayerItems || album.WorkCount != len(album.Works) {
-		return nil, fmt.Errorf("album reference must contain the complete Three Kingdoms album within player capacity")
+	if album.ID != expectedID || len(album.Works) < 2 || len(album.Works) > rpcapi.MaxAudioPlayerItems || album.WorkCount != len(album.Works) {
+		return nil, fmt.Errorf("album reference must contain the complete %s album within player capacity", expectedID)
 	}
 	items := make([]*rpcpb.AudioPlayerItem, len(album.Works))
 	seen := make(map[string]bool, len(items))
@@ -182,6 +197,6 @@ func liteLinkAlbumReference(data []byte) (map[string]any, error) {
 		"album_id": album.ID,
 		"count":    len(items),
 		"playlist": map[string]any{"items": items},
-		"readback": map[string]any{"items": items, "playlist_revision": 2},
+		"readback": map[string]any{"items": items, "playlist_revision": revision},
 	}, nil
 }
