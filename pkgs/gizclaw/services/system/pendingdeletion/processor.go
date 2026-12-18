@@ -176,12 +176,19 @@ func (p *Processor) run(ctx context.Context, done chan<- struct{}) {
 		case <-ticker.C:
 			p.scan(ctx, dispatch)
 		case <-p.wake:
-			p.scan(ctx, dispatch)
+			// Wake accelerates newly enqueued due work; keep failed recovery
+			// scans on the periodic ticker so bursts of normal deletions do
+			// not repeatedly walk historical failed indexes.
+			p.scanWithRecovery(ctx, dispatch, false)
 		}
 	}
 }
 
 func (p *Processor) scan(ctx context.Context, dispatch chan<- dispatchItem) {
+	p.scanWithRecovery(ctx, dispatch, true)
+}
+
+func (p *Processor) scanWithRecovery(ctx context.Context, dispatch chan<- dispatchItem, includeFailedRecovery bool) {
 	sources := p.registry.sources()
 	for _, source := range sources {
 		p.observeSourceStats(ctx, source)
@@ -227,7 +234,7 @@ func (p *Processor) scan(ctx context.Context, dispatch chan<- dispatchItem) {
 		} else {
 			p.scanCursors[source.Name()] = next
 		}
-		if p.scanFailedRecovery(ctx, source, dispatch) {
+		if includeFailedRecovery && p.scanFailedRecovery(ctx, source, dispatch) {
 			p.scanStart = (i + 1) % len(sources)
 			return
 		}

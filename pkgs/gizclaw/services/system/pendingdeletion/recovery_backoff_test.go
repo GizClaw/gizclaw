@@ -2,6 +2,7 @@ package pendingdeletion
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -128,5 +129,59 @@ func TestFailedRecoveryBackoffDoesNotHoldOtherResources(t *testing.T) {
 	}
 	if handler.calls.Load() != 1 {
 		t.Fatal("independent resource was not finalized while the first probe remained blocked")
+	}
+}
+
+func TestFailedRecoveryBackoffHandlesAbove4096TasksAndTerminalCooldown(t *testing.T) {
+	now := time.Unix(10000, 0)
+	var backoff failedRecoveryBackoff
+	const count = 5000
+	tasks := make([]Task, count)
+	for i := range count {
+		tasks[i] = Task{
+			Source:        "peer",
+			Record:        Record{DeletionID: fmt.Sprintf("legacy-%05d", i)},
+			Status:        StatusFailed,
+			UpdatedAt:     now,
+			LastErrorCode: "peer_replacement_ambiguous",
+		}
+		probe := backoff.begin(tasks[i], now)
+		if probe == nil {
+			t.Fatalf("probe %d was rejected unexpectedly", i)
+		}
+		if !backoff.shouldWarn(probe, "retirement_scope_ambiguous") {
+			t.Fatalf("probe %d did not emit first warning", i)
+		}
+		backoff.endTerminal(probe, now)
+	}
+	if len(backoff.entries) != count {
+		t.Fatalf("cached entries=%d want %d (must not thrash at 4096)", len(backoff.entries), count)
+	}
+	// Still deferred 4 hours later; no entry evicted and no duplicate warn.
+	mid := now.Add(4 * time.Hour)
+	for i := range count {
+		if !backoff.isDeferred(tasks[i], mid) {
+			t.Fatalf("task %d was evicted or expired before terminal cooldown", i)
+		}
+		if backoff.begin(tasks[i], mid) != nil {
+			t.Fatalf("task %d re-probed before terminal cooldown", i)
+		}
+	}
+	// After terminal delay elapses, unchanged outcome must still deduplicate warnings.
+	later := now.Add(failedRecoveryTerminalDelay + time.Hour)
+	if backoff.isDeferred(tasks[0], later) {
+		t.Fatal("task remained deferred after terminal cooldown elapsed")
+	}
+	reprobe := backoff.begin(tasks[0], later)
+	if reprobe == nil || backoff.shouldWarn(reprobe, "retirement_scope_ambiguous") {
+		t.Fatal("re-probing unchanged terminal outcome emitted duplicate warning")
+	}
+	backoff.endTerminal(reprobe, later)
+
+	// Changing the failed observation immediately clears deferral.
+	changed := tasks[1]
+	changed.UpdatedAt = changed.UpdatedAt.Add(time.Second)
+	if backoff.isDeferred(changed, mid) {
+		t.Fatal("changed observation remained deferred")
 	}
 }

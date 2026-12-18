@@ -13,21 +13,144 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
+from psycopg_pool import ConnectionPool
 from fastapi import HTTPException
 
 OBSERVATION = "gizclaw.observation_id"
 DIGEST = "gizclaw.observation_digest"
 INDEX = "gizclaw.fact_index"
-_connections = threading.BoundedSemaphore(16)
+_ALLOWED_ROUTING_FIELDS = frozenset({"user_id", "agent_id", "run_id"})
+_DDL_LOCK_KEY = 0x47697A4D656D30
+_MAX_POOL_CONNECTIONS = 16
 _table = "gizclaw_direct_observations"
 _ddl = f"""CREATE TABLE IF NOT EXISTS {_table} (
     collection TEXT NOT NULL, routing TEXT NOT NULL, observation TEXT NOT NULL,
     digest TEXT NOT NULL, result_ids TEXT,
     PRIMARY KEY (collection, routing, observation))"""
+_pg_direct_indexes = (
+    f"""CREATE INDEX IF NOT EXISTS {_table}_col_user_idx
+        ON {_table} (collection, ((routing::jsonb) ->> 'user_id'))""",
+    f"""CREATE INDEX IF NOT EXISTS {_table}_routing_gin_idx
+        ON {_table} USING gin ((routing::jsonb) jsonb_path_ops)""",
+)
+_pg_pool_lock = threading.Lock()
+_pg_pools: dict[str, ConnectionPool] = {}
+_pg_schema_ready: set[tuple[str, str]] = set()
 
 
 def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _index_name(collection: str, suffix: str) -> str:
+    candidate = f"{collection}_{suffix}"
+    if len(candidate) <= 63:
+        return candidate
+    digest = hashlib.sha256(candidate.encode()).hexdigest()[:12]
+    prefix_limit = 63 - len(suffix) - len(digest) - 2
+    return f"{collection[:prefix_limit]}_{digest}_{suffix}"
+
+
+def _release_advisory_locks(db, cursor, keys) -> None:
+    if not keys or db.closed:
+        return
+    try:
+        for key in reversed(keys):
+            cursor.execute("SELECT pg_advisory_unlock(%s)", (key,))
+    except Exception:
+        # Never return a connection with an unreleased session lock to the pool.
+        try:
+            db.close()
+        except Exception:
+            # Preserve the original unlock failure after best-effort close.
+            pass
+        raise
+
+
+def _pg_pool(dsn: str) -> ConnectionPool:
+    with _pg_pool_lock:
+        pool = _pg_pools.get(dsn)
+        if pool is None:
+            # This pool boundary is independent of Mem0's vector pool: holding a
+            # coordinator connection cannot consume the connections SDK writes need.
+            pool = ConnectionPool(
+                conninfo=dsn,
+                min_size=0,
+                max_size=_MAX_POOL_CONNECTIONS,
+                kwargs={"autocommit": True},
+                open=True,
+            )
+            _pg_pools[dsn] = pool
+        return pool
+
+
+def _ensure_direct_table_pg(db, dsn: str) -> None:
+    with _pg_pool_lock:
+        if (dsn, "") in _pg_schema_ready:
+            return
+    with db.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_lock(%s)", (_DDL_LOCK_KEY,))
+        try:
+            cursor.execute(_ddl)
+            for statement in _pg_direct_indexes:
+                cursor.execute(statement)
+        finally:
+            _release_advisory_locks(db, cursor, (_DDL_LOCK_KEY,))
+    with _pg_pool_lock:
+        _pg_schema_ready.add((dsn, ""))
+
+
+def prepare_pgvector(memory) -> None:
+    """Ensure direct observation and pgvector entity-filter indexes exist once at startup."""
+    vector_store = getattr(getattr(memory, "config", None), "vector_store", None)
+    if getattr(vector_store, "provider", None) != "pgvector":
+        return
+    vs_config = getattr(vector_store, "config", None)
+    dsn = getattr(vs_config, "connection_string", None)
+    collection = getattr(vs_config, "collection_name", None)
+    if not isinstance(dsn, str) or not dsn or not isinstance(collection, str) or not collection:
+        return
+    with _pg_pool(dsn).connection() as db:
+        _ensure_direct_table_pg(db, dsn)
+        with _pg_pool_lock:
+            if (dsn, collection) in _pg_schema_ready:
+                return
+        with db.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_lock(%s)", (_DDL_LOCK_KEY,))
+            try:
+                table_id = sql.Identifier(collection)
+                cursor.execute(
+                    sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {} ((payload ->> 'user_id'))").format(
+                        sql.Identifier(_index_name(collection, "user_id_idx")),
+                        table_id,
+                    )
+                )
+                for field in ("agent_id", "run_id"):
+                    cursor.execute(
+                        sql.SQL(
+                            "CREATE INDEX IF NOT EXISTS {} ON {} ((payload ->> {})) WHERE payload ? {}"
+                        ).format(
+                            sql.Identifier(_index_name(collection, f"{field}_idx")),
+                            table_id,
+                            sql.Literal(field),
+                            sql.Literal(field),
+                        )
+                    )
+            finally:
+                _release_advisory_locks(db, cursor, (_DDL_LOCK_KEY,))
+        with _pg_pool_lock:
+            _pg_schema_ready.add((dsn, collection))
+
+
+def close() -> None:
+    """Close cached PostgreSQL coordinator pools owned by this module."""
+    with _pg_pool_lock:
+        pools = list(_pg_pools.values())
+        _pg_pools.clear()
+        _pg_schema_ready.clear()
+    for pool in pools:
+        pool.close()
 
 
 @contextmanager
@@ -35,15 +158,10 @@ def _database(memory, routing):
     config = memory.config.vector_store
     collection = config.config.collection_name
     if config.provider == "pgvector":
-        # This pool boundary is independent of Mem0's vector pool: holding a
-        # coordinator connection cannot consume the connections SDK writes need.
-        with _connections, psycopg.connect(config.config.connection_string, autocommit=True) as db:
+        dsn = config.config.connection_string
+        with _pg_pool(dsn).connection() as db:
+            _ensure_direct_table_pg(db, dsn)
             with db.cursor() as cursor:
-                cursor.execute("SELECT pg_advisory_lock(%s)", (0x47697A4D656D30,))
-                try:
-                    cursor.execute(_ddl)
-                finally:
-                    cursor.execute("SELECT pg_advisory_unlock(%s)", (0x47697A4D656D30,))
                 keys = []
                 try:
                     for field, value in sorted(routing.items()):
@@ -52,8 +170,7 @@ def _database(memory, routing):
                         keys.append(key)
                     yield db, collection, "%s"
                 finally:
-                    for key in reversed(keys):
-                        cursor.execute("SELECT pg_advisory_unlock(%s)", (key,))
+                    _release_advisory_locks(db, cursor, keys)
     else:
         # Embedded Qdrant has one process owner and the service already holds
         # its memory lock. Keep the reservation beside durable Mem0 history.
@@ -143,17 +260,44 @@ def _cursor(db):
     return db.cursor() if isinstance(db, psycopg.Connection) else _sqlite_cursor(db)
 
 
+def _delete_reservations_pg(cursor, collection: str, routing: dict[str, str]) -> None:
+    route_json = _canonical(routing)
+    if "user_id" in routing:
+        cursor.execute(
+            f"DELETE FROM {_table} "
+            "WHERE collection = %s "
+            "AND ((routing::jsonb) ->> 'user_id') = %s "
+            "AND (routing::jsonb) @> %s::jsonb",
+            (collection, routing["user_id"], route_json),
+        )
+    else:
+        cursor.execute(
+            f"DELETE FROM {_table} "
+            "WHERE collection = %s AND (routing::jsonb) @> %s::jsonb",
+            (collection, route_json),
+        )
+
+
+def _delete_reservations_sqlite(cursor, collection: str, routing: dict[str, str]) -> None:
+    fields = sorted(routing)
+    predicates = " AND ".join(f"json_extract(routing, '$.{field}') = ?" for field in fields)
+    cursor.execute(
+        f"DELETE FROM {_table} WHERE collection = ? AND {predicates}",
+        (collection, *(routing[field] for field in fields)),
+    )
+
+
 @contextmanager
 def purge(memory, routing):
+    if not routing or any(field not in _ALLOWED_ROUTING_FIELDS for field in routing):
+        raise ValueError("direct purge requires valid routing fields")
     with _database(memory, routing) as (db, collection, parameter):
         yield
-        # Entity purges may cover compound routes. Remove only reservations
-        # whose exact native routing contains every selected dimension.
+        # Entity purges may cover compound routes. Push the containment predicate
+        # into SQL so only reservations matching every selected dimension are deleted.
         with _cursor(db) as cursor:
-            cursor.execute(f"SELECT routing, observation FROM {_table} WHERE collection={parameter}", (collection,))
-            for route, observation in cursor.fetchall():
-                values = json.loads(route)
-                if all(values.get(key) == value for key, value in routing.items()):
-                    cursor.execute(f"DELETE FROM {_table} WHERE collection={parameter} AND routing={parameter} AND observation={parameter}",
-                                   (collection, route, observation))
+            if parameter == "%s":
+                _delete_reservations_pg(cursor, collection, routing)
+            else:
+                _delete_reservations_sqlite(cursor, collection, routing)
         db.commit()

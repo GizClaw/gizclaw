@@ -156,6 +156,11 @@ func TestPeerDeletionRuns32HourlyPassesAndRebuildsLateInventory(t *testing.T) {
 	if socialAdapter.prepareCalls != 32 || socialAdapter.retired != 1 || base.sessionCalls != 32 || base.bindingCalls != 1 {
 		t.Fatalf("passes=%d late-members=%d credential-cleanups=%d bindings=%d", socialAdapter.prepareCalls, socialAdapter.retired, base.sessionCalls, base.bindingCalls)
 	}
+	// Pass 1 purges and verifies; pass 9 discovers a late group and re-purges;
+	// pass 32 runs one final read-only absence check before removing the binding.
+	if base.memoryPurgeCalls != 2 || base.memoryAbsentCalls != 3 {
+		t.Fatalf("memory calls with late child = purge:%d absent:%d, want 2/3", base.memoryPurgeCalls, base.memoryAbsentCalls)
+	}
 	if found, err := store.HasMember(ctx, snPrefix(sn), key.String()); err != nil || found {
 		t.Fatalf("identifier index remains after final pass: %v, %v", found, err)
 	}
@@ -399,5 +404,79 @@ func TestPeerDeletionKeepsRequestWhen32ndPassCannotFinish(t *testing.T) {
 	}
 	if _, err := handler.Source.GetTask(ctx, claim.Record.DeletionID); !errors.Is(err, pendingdeletion.ErrNotFound) {
 		t.Fatalf("request did not finish after recovery: %v", err)
+	}
+}
+
+func TestPeerDeletionDeduplicatesMemoryPurgeAcross32Passes(t *testing.T) {
+	ctx, key := t.Context(), giznet.PublicKey{73}
+	store := kv.NewMemory(nil)
+	server := &Server{Store: store, ServerPublicKey: giznet.PublicKey{100}}
+	saveTestPeer(t, server, key, apitypes.DeviceInfo{})
+	if err := server.DeleteSelf(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	record, err := pendingdeletion.GetByLocator(ctx, store, pendingdeletion.KindPeer, key.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := record.DeletedAt.Add(time.Second)
+	absent := true
+	base := &peerDeletionAdapters{publicKey: key.String(), memoryAbsent: &absent}
+
+	runPass := func(exec int) error {
+		source := PendingDeletionSource(store)
+		claim := claimPeerDeletion(t, source, now)
+		handler := DeletionHandler{
+			Server: server, Source: source, Assignments: testDeletionAssignments{},
+			Social: base, Workspaces: base, APIKeys: base, RuntimeProfiles: base,
+			Memory: base, Quiescer: base, WorkspaceLookup: emptyPeerLookup{}, FriendGroupLookup: emptyPeerLookup{},
+			Now: func() time.Time { return now },
+		}
+		err := handler.Handle(ctx, claim)
+		if err != nil {
+			var outcome *pendingdeletion.OutcomeError
+			if !errors.As(err, &outcome) || outcome.Class != pendingdeletion.OutcomeDeferred {
+				t.Fatalf("pass %d unexpected error: %v", exec, err)
+			}
+			if deferErr := source.Defer(ctx, claim, outcome.Code, outcome.Message, now.Add(outcome.After), now); deferErr != nil {
+				t.Fatal(deferErr)
+			}
+			now = now.Add(outcome.After)
+		}
+		return err
+	}
+
+	for exec := 1; exec <= 31; exec++ {
+		if err := runPass(exec); err == nil {
+			t.Fatalf("pass %d finished early", exec)
+		}
+	}
+	// All 31 intermediate passes perform only a single initial purge + verify.
+	if base.memoryPurgeCalls != 1 || base.memoryAbsentCalls != 1 {
+		t.Fatalf("after 31 passes memory calls = purge:%d absent:%d, want 1/1", base.memoryPurgeCalls, base.memoryAbsentCalls)
+	}
+
+	// Simulate late memory appearing before the 32nd final pass: final verification
+	// must detect it, reset the verified checkpoint, purge, and defer.
+	absent = false
+	err = runPass(32)
+	var outcome *pendingdeletion.OutcomeError
+	if !errors.As(err, &outcome) || outcome.Code != "memory_cleanup_pending" || base.bindingCalls != 0 {
+		t.Fatalf("late memory on final pass = %v, bindings=%d", err, base.bindingCalls)
+	}
+	if base.memoryPurgeCalls != 2 || base.memoryAbsentCalls != 2 {
+		t.Fatalf("after final-pass detection memory calls = purge:%d absent:%d, want 2/2", base.memoryPurgeCalls, base.memoryAbsentCalls)
+	}
+
+	// Once absent again on pass 33, cleanup purges/verifies and finalizes cleanly.
+	absent = true
+	if err := runPass(33); err != nil {
+		t.Fatalf("final recovery pass failed: %v", err)
+	}
+	if base.memoryPurgeCalls != 3 || base.memoryAbsentCalls != 3 || base.bindingCalls != 1 {
+		t.Fatalf("after completion memory calls = purge:%d absent:%d bindings=%d", base.memoryPurgeCalls, base.memoryAbsentCalls, base.bindingCalls)
+	}
+	if _, err := PendingDeletionSource(store).GetTask(ctx, record.DeletionID); !errors.Is(err, pendingdeletion.ErrNotFound) {
+		t.Fatalf("completed request remains: %v", err)
 	}
 }

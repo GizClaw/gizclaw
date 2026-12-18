@@ -73,9 +73,9 @@ type Stores struct {
 }
 
 // New creates logical stores on top of already-opened physical storage
-// backends. TiKV roots start a bounded expiration worker owned by Stores;
-// Close cancels and joins it. The caller owns the physical storage lifecycle
-// and must close Stores before Storage.
+// backends. TiKV roots start bounded expiration and MVCC GC workers owned by
+// Stores; Close cancels and joins them. The caller owns the physical storage
+// lifecycle and must close Stores before Storage.
 func New(configs map[string]Config, physical *storage.Storage) (*Stores, error) {
 	if physical == nil && needsPhysicalStorage(configs) {
 		return nil, fmt.Errorf("stores: storage registry is nil")
@@ -505,7 +505,7 @@ func (r *Stores) newKV(name string, cfg Config) (kv.Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stores: keyvalue %q use tikv storage %q: %w", name, cfg.Storage, err)
 		}
-		r.logicClosers = append(r.logicClosers, startTiKVExpiryWorker(root))
+		r.logicClosers = append(r.logicClosers, startTiKVExpiryWorker(root), startTiKVGCWorker(root))
 		r.kvRoots[cfg.Storage] = base
 	case storage.KindRedis:
 		if existing := r.kvRoots[cfg.Storage]; existing != nil {

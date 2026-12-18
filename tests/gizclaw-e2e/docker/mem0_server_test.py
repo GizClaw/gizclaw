@@ -1038,6 +1038,149 @@ class DirectObservationTest(unittest.TestCase):
                     self.request(**values)
         self.memory.add.assert_not_called()
 
+    def test_sqlite_purge_pushes_compound_routing_filter_to_sql(self):
+        import sqlite3
+        from pathlib import Path
+
+        def reserve(obs_id, **routing):
+            req = mem0_server.MemoryCreate(
+                **routing,
+                infer=False,
+                observation_id=obs_id,
+                observation_digest="a" * 64,
+                messages=[{"role": "user", "content": f"fact-{obs_id}"}],
+            )
+            mem0_server.add_memory(req)
+
+        # Allow compound routing payload matching in the fake vector store.
+        self.memory.vector_store.list.side_effect = lambda filters, top_k: [[
+            SimpleNamespace(id=key, payload={**record["metadata"], "data": record["memory"], **{k: v for k, v in record.items() if k in ("user_id", "agent_id", "run_id")}})
+            for key, record in self.records.items()
+            if all(record["metadata"].get(k, record.get(k)) == v for k, v in filters.items())
+        ][:top_k]]
+
+        reserve("u1", user_id="u-a")
+        reserve("u1-ax", user_id="u-a", agent_id="agent-x")
+        reserve("u1-ay", user_id="u-a", agent_id="agent-y")
+        reserve("u2", user_id="u-b")
+
+        db_path = Path(self.memory.config.history_db_path).with_suffix(".observations.db")
+
+        def remaining():
+            with sqlite3.connect(db_path) as conn:
+                return {row[0] for row in conn.execute("SELECT observation FROM gizclaw_direct_observations")}
+
+        self.assertEqual(remaining(), {"u1", "u1-ax", "u1-ay", "u2"})
+        mem0_server.delete_memories(user_id="u-a", agent_id="agent-x")
+        self.assertEqual(remaining(), {"u1", "u1-ay", "u2"})
+        mem0_server.delete_memories(user_id="u-a")
+        self.assertEqual(remaining(), {"u2"})
+
+    def test_pgvector_purge_pushes_sql_predicates_and_reuses_pool(self):
+        executed = []
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def close(self):
+                pass
+
+            def execute(self, statement, params=None):
+                executed.append((str(statement), params))
+
+            def fetchall(self):
+                raise AssertionError("purge must not fetch all reservations into Python")
+
+        class FakeConn:
+            closed = False
+
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        fake_conn = FakeConn()
+        pool_instances = []
+
+        class FakePool:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.closed = False
+                pool_instances.append(self)
+
+            @contextlib.contextmanager
+            def connection(self):
+                yield fake_conn
+
+            def close(self):
+                self.closed = True
+
+        pg_memory = SimpleNamespace(
+            config=SimpleNamespace(
+                vector_store=SimpleNamespace(
+                    provider="pgvector",
+                    config=SimpleNamespace(
+                        collection_name="gizclaw_memories_1024",
+                        connection_string="postgresql://fixture/db",
+                    ),
+                )
+            )
+        )
+        self.addCleanup(mem0_server.direct.close)
+        with mock.patch.object(mem0_server.direct, "ConnectionPool", FakePool):
+            mem0_server.direct.prepare_pgvector(pg_memory)
+            self.assertEqual(len(pool_instances), 1)
+            ddl_sql = "\n".join(stmt for stmt, _ in executed)
+            self.assertIn("CREATE TABLE IF NOT EXISTS gizclaw_direct_observations", ddl_sql)
+            self.assertIn("gizclaw_direct_observations_col_user_idx", ddl_sql)
+            self.assertIn("gizclaw_direct_observations_routing_gin_idx", ddl_sql)
+            self.assertIn("gizclaw_memories_1024_user_id_idx", ddl_sql)
+            self.assertIn("gizclaw_memories_1024_agent_id_idx", ddl_sql)
+            self.assertIn("gizclaw_memories_1024_run_id_idx", ddl_sql)
+
+            executed.clear()
+            with mem0_server.direct.purge(pg_memory, {"user_id": "u-1"}):
+                pass
+            with mem0_server.direct.purge(pg_memory, {"user_id": "u-1", "agent_id": "a-1"}):
+                pass
+            with mem0_server.direct.purge(pg_memory, {"agent_id": "a-1"}):
+                pass
+
+            # Pool is reused and hot path never runs DDL or SELECT * fetchall.
+            self.assertEqual(len(pool_instances), 1)
+            hot_sql = [stmt for stmt, _ in executed]
+            self.assertFalse(any("CREATE TABLE" in s or "CREATE INDEX" in s for s in hot_sql))
+            self.assertFalse(any("SELECT routing" in s for s in hot_sql))
+            deletes = [(s, p) for s, p in executed if s.startswith("DELETE FROM gizclaw_direct_observations")]
+            self.assertEqual(len(deletes), 3)
+            self.assertIn("->> 'user_id'", deletes[0][0])
+            self.assertEqual(deletes[0][1], ("gizclaw_memories_1024", "u-1", '{"user_id":"u-1"}'))
+            self.assertIn("->> 'user_id'", deletes[1][0])
+            self.assertEqual(deletes[1][1], ("gizclaw_memories_1024", "u-1", '{"agent_id":"a-1","user_id":"u-1"}'))
+            self.assertNotIn("->> 'user_id'", deletes[2][0])
+            self.assertIn("@> %s::jsonb", deletes[2][0])
+            self.assertEqual(deletes[2][1], ("gizclaw_memories_1024", '{"agent_id":"a-1"}'))
+
+            mem0_server.direct.close()
+            self.assertTrue(pool_instances[0].closed)
+
+    def test_pg_index_name_preserves_short_and_bounds_long_names(self):
+        self.assertEqual(
+            mem0_server.direct._index_name("gizclaw_memories_1024", "user_id_idx"),
+            "gizclaw_memories_1024_user_id_idx",
+        )
+        long_name = mem0_server.direct._index_name("c" * 60, "agent_id_idx")
+        self.assertLessEqual(len(long_name), 63)
+        self.assertTrue(long_name.endswith("_agent_id_idx"))
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -1057,9 +1200,13 @@ class CollectionReadinessTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_collection_is_ready_before_requests_are_accepted(self):
         memory = self.memory()
-        with mock.patch.object(mem0_server, "_build_memory", return_value=memory):
+        with mock.patch.object(mem0_server, "_build_memory", return_value=memory), \
+                mock.patch.object(mem0_server.direct, "prepare_pgvector") as prepare, \
+                mock.patch.object(mem0_server.direct, "close") as close_direct:
             async with mem0_server._lifespan(mem0_server.app):
                 memory.vector_store._ensure_collection.assert_called_once_with()
+                prepare.assert_called_once_with(memory)
+        close_direct.assert_called_once_with()
         memory.vector_store.connection_pool.close.assert_called_once_with()
         memory.close.assert_called_once_with()
 

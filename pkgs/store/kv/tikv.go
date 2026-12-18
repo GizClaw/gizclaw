@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -37,10 +38,11 @@ type TiKVReadOptions struct {
 // Close is a no-op. TiKV's snapshot isolation is strengthened for mutation
 // conditions by writing every guard, including absent guards.
 type TiKV struct {
-	client *tikv.KVStore
-	opts   *Options
-	labels []*metapb.StoreLabel
-	local  *tiKVLocalWrites
+	client          *tikv.KVStore
+	opts            *Options
+	labels          []*metapb.StoreLabel
+	local           *tiKVLocalWrites
+	gcV2Unavailable atomic.Bool
 }
 
 // NewTiKVWithClient borrows a transactional client without performing I/O.

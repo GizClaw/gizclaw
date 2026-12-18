@@ -87,6 +87,17 @@ func TestTiKVCollectionContracts(t *testing.T) {
 	})
 	t.Run("expiry-concurrent-refresh", func(t *testing.T) { testTiKVExpiryRefresh(t, store) })
 	t.Run("stale-expiry-progress", func(t *testing.T) { testTiKVStaleExpiryProgress(t, store) })
+	t.Run("mvcc-gc-safe-point", func(t *testing.T) {
+		first, err := store.AdvanceGCSafePoint(t.Context(), TiKVGCOptions{Owner: "gc-owner-a"})
+		if err != nil || first.SkippedLease || first.SafePoint == 0 {
+			t.Fatalf("first gc pass = %+v, err=%v", first, err)
+		}
+		t.Cleanup(func() { store.releaseGCLease(context.Background(), "gc-owner-a") })
+		second, err := store.AdvanceGCSafePoint(t.Context(), TiKVGCOptions{Owner: "gc-owner-b"})
+		if err != nil || !second.SkippedLease {
+			t.Fatalf("contending gc pass = %+v, err=%v", second, err)
+		}
+	})
 	t.Run("guard-write-skew", func(t *testing.T) {
 		prefix := Key{"write-skew", time.Now().Format("150405.000000000")}
 		a, b := append(cloneKey(prefix), "a"), append(cloneKey(prefix), "b")

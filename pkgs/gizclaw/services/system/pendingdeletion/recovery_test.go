@@ -284,3 +284,55 @@ func TestRecoveryRegistrationRequiresConditionalRetry(t *testing.T) {
 		t.Fatal("automatic recovery accepted an unconditional retry source")
 	}
 }
+
+func TestWakeSkipsFailedRecoveryScanAndDeferredTasksSkipDispatch(t *testing.T) {
+	base := KVSource{Store: kv.NewMemory(nil), SourceName: "peer", OwnedKinds: []Kind{KindPeer}}
+	retained := seedFailedRecoveryTask(t, base, "retained-terminal", time.Unix(100, 0))
+	source := &boundedRecoverySource{KVSource: base}
+	var probes atomic.Int32
+	handler := &automaticKVHandler{
+		finalizingKVHandler: finalizingKVHandler{kind: KindPeer, source: base},
+		probe: func(context.Context, Task) (bool, error) {
+			probes.Add(1)
+			return false, Terminal("retirement_scope_ambiguous", "retain for repair", nil)
+		},
+	}
+	registry := NewRegistry()
+	if err := registry.Register(source, handler); err != nil {
+		t.Fatal(err)
+	}
+	cfg := recoveryTestConfig()
+	cfg.PageSize = 10
+	cfg.DispatchCapacity = 10
+	processor, err := NewProcessor(registry, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Event-driven Wake scan (includeFailedRecovery=false) must not walk failed indexes.
+	dispatch := make(chan dispatchItem, 10)
+	processor.scanWithRecovery(t.Context(), dispatch, false)
+	if source.lists.Load() != 0 || len(dispatch) != 0 {
+		t.Fatalf("wake scan walked failed recovery: lists=%d dispatched=%d", source.lists.Load(), len(dispatch))
+	}
+
+	// Periodic scan dispatches the unprobed failed task once; terminal rejection cools down.
+	processor.scan(t.Context(), dispatch)
+	if len(dispatch) != 1 {
+		t.Fatalf("initial recovery scan dispatched=%d want 1", len(dispatch))
+	}
+	item := <-dispatch
+	processor.process(t.Context(), item)
+	if probes.Load() != 1 {
+		t.Fatalf("probes=%d want 1", probes.Load())
+	}
+
+	// Subsequent periodic scan sees the task is deferred and skips dispatching it to workers.
+	processor.scan(t.Context(), dispatch)
+	if len(dispatch) != 0 {
+		t.Fatalf("deferred task was re-dispatched: len=%d", len(dispatch))
+	}
+	if _, err := base.GetTask(t.Context(), retained.Record.DeletionID); err != nil {
+		t.Fatalf("retained task disappeared: %v", err)
+	}
+}
