@@ -96,14 +96,14 @@ func (s *peerHTTP) InvokeClientTool(ctx context.Context, request peerhttp.Invoke
 	if err := decoder.Decode(&body); err != nil {
 		return clientToolFailure(invalidDeviceRequest("invalid tool arguments")), nil
 	}
-	value, failure := s.invokeClientToolForOwner(ctx, owner, body.Tool, body.Args, nil)
+	value, failure := s.invokeClientToolForOwner(ctx, owner, body.Tool, body.Args, nil, false)
 	if failure != nil {
 		return clientToolFailure(failure), nil
 	}
 	return peerhttp.InvokeClientTool200JSONResponse{Result: value}, nil
 }
 
-func (s *peerHTTP) invokeClientToolForOwner(ctx context.Context, owner giznet.PublicKey, name string, args map[string]any, authorize func(context.Context) *deviceControlError) (map[string]any, *deviceControlError) {
+func (s *peerHTTP) invokeClientToolForOwner(ctx context.Context, owner giznet.PublicKey, name string, args map[string]any, authorize func(context.Context) *deviceControlError, resumeStopped bool) (map[string]any, *deviceControlError) {
 	tool, err := rpcapi.ClientToolByName(name)
 	if err != nil {
 		return nil, invalidDeviceRequest("unknown tool")
@@ -122,12 +122,29 @@ func (s *peerHTTP) invokeClientToolForOwner(ctx context.Context, owner giznet.Pu
 	if failure != nil {
 		return nil, failure
 	}
-	payload, err := proto.Marshal(message)
-	if err != nil {
-		return nil, internalDeviceControlError()
+	if play, ok := message.(*rpcpb.ClientDeviceAudioPlayerPlayRequest); ok && resumeStopped && play.Index == nil {
+		opts.prepare = func(ctx context.Context, client *rpcClient, conn net.Conn) error {
+			status, err := client.AudioPlayerGet(ctx, conn, &rpcpb.ClientDeviceAudioPlayerGetRequest{})
+			if err != nil {
+				return err
+			}
+			if err := rpcapi.ValidateAudioPlayerStatus(status.GetValue()); err != nil {
+				return err
+			}
+			// The firmware treats an omitted index as zero. A stopped queue
+			// retains its selection, while replacing a queue clears it.
+			if status.Value.State == "stopped" {
+				play.Index = status.Value.CurrentIndex
+			}
+			return nil
+		}
 	}
 	var responseMessage proto.Message
 	_, failure = callDeviceControl(ctx, s.DeviceControl, owner, opts, func(ctx context.Context, client *rpcClient, conn net.Conn) (*rpcpb.ClientToolV0InvokeResponse, error) {
+		payload, err := proto.Marshal(message)
+		if err != nil {
+			return nil, err
+		}
 		params, err := newRPCRequestParams(&rpcpb.ClientToolV0InvokeRequest{Tool: tool, Payload: payload}, (*rpcapi.RPCPayload).FromClientToolV0InvokeRequest)
 		if err != nil {
 			return nil, err

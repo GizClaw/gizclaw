@@ -21,7 +21,7 @@ func TestLiteLinkMCPGiztestDocumentsValidate(t *testing.T) {
 
 func TestLiteLinkAlbumReferencePreservesCompleteCatalogOrder(t *testing.T) {
 	data := `{"id":"history.three-kingdoms","work_count":2,"works":[{"id":"episode-b","title":"Second alphabetically, first in catalog","audio":{"url":"https://example.test/b.ogg"}},{"id":"episode-a","title":"First alphabetically, second in catalog","audio":{"url":"https://example.test/a.ogg"}}]}`
-	reference, err := liteLinkAlbumReference([]byte(data))
+	reference, err := liteLinkAlbumReference([]byte(data), "history.three-kingdoms", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,6 +36,11 @@ func TestLiteLinkAlbumReferencePreservesCompleteCatalogOrder(t *testing.T) {
 	if len(readback) != len(items) || readback[1].GetSourceRef() != "episode-a" {
 		t.Fatal("readback reference is incomplete")
 	}
+	dance := strings.Replace(data, "history.three-kingdoms", "music.animal-dance", 1)
+	replacement, err := liteLinkAlbumReference([]byte(dance), "music.animal-dance", 3)
+	if err != nil || replacement["album_id"] != "music.animal-dance" || replacement["readback"].(map[string]any)["playlist_revision"] != 3 {
+		t.Fatalf("wrong replacement album or revision: %v, %v", replacement, err)
+	}
 	for name, invalid := range map[string]string{
 		"wrong album":      strings.Replace(data, `"id":"history.three-kingdoms"`, `"id":"other-album"`, 1),
 		"truncated album":  strings.Replace(data, `"work_count":2`, `"work_count":3`, 1),
@@ -44,7 +49,7 @@ func TestLiteLinkAlbumReferencePreservesCompleteCatalogOrder(t *testing.T) {
 		"invalid URL":      strings.Replace(data, `https://example.test/a.ogg`, `http://example.test/a.ogg`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := liteLinkAlbumReference([]byte(invalid)); err == nil {
+			if _, err := liteLinkAlbumReference([]byte(invalid), "history.three-kingdoms", 2); err == nil {
 				t.Fatal("invalid catalog reference accepted")
 			}
 		})

@@ -263,4 +263,4 @@ IDs are unique across the manifest, case-sensitive and at most 64 ASCII bytes ma
 
 ## Profile Tool aliases
 
-`resources.tools` uses dedicated source bindings. `workflows.<alias>.toolkit.tool_names` is the only runtime opt-in authority; Workspace aliases can only narrow it. HTTP resource IDs, fixed current-Peer MHS instances and predefined ClientTool programs use the same [runtime catalog](./runtime/toolkit). Legacy Workflow fixed Tool IDs grant nothing. Devices report concrete MHS instance capabilities through `client.rpc.methods.list.mhs_v0`; missing capability information is unknown.
+`resources.tools` uses dedicated source bindings. `workflows.<alias>.toolkit.tool_names` controls runtime opt-in. Workspace aliases can only narrow it. HTTP resource IDs, fixed current-Peer MHS instances and predefined ClientTool programs use the same [runtime catalog](./runtime/toolkit). Legacy Workflow fixed Tool IDs grant nothing. Devices report concrete MHS instance capabilities through `client.rpc.methods.list.mhs_v0`. The catalog treats missing capabilities as unknown by default.
