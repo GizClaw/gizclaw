@@ -79,6 +79,18 @@ become public assistant control events.
 
 Both proposal and reply verification use a safe projection of the current catalog. MHS facts group read/write availability and authorized write fields by exact id/hwd; readable never implies writable. Verbatim user turns are projected separately in order, without turning assistant proposals into user authority. Other targets, descriptions and availability provide business context for configured defaults; private HTTP executors and authentication are excluded. A catalog lookup failure prevents the verification model call and execution.
 
+Model-facing `run.workspace.set` lists only aliases that resolve to another
+available, non-system Workspace owned by this Peer. Discovery uses the same most
+recently active selection and name tie-break as dispatch. No matching target or
+a failed lookup hides the switch tool. Invocation checks the targets again.
+Peer discovery continues to report installed procedures.
+
+For the H106 `web.search` binding to `h106-voice-web-search`, the Server supplies
+missing `search_type` and `count` from the resource's singleton enums. It omits
+an optional `time_range` given as an empty string, the string `"null"` or JSON
+`null`. Conflicting values, duplicate keys and other invalid arguments are
+rejected. The original HTTP schema and authorization govern the effective request.
+
 ## HTTP resource persistence and authentication
 
 Admin HTTP resources remain in the SQL `tools` table. Canonical ID is the primary key and

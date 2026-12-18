@@ -1,0 +1,262 @@
+apiVersion: gizclaw.admin/v1alpha1
+kind: ResourceList
+spec:
+  items:
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Credential
+    metadata:
+      id: recovery-volc
+    spec:
+      provider: volc
+      body:
+        ark_api_key: local-protocol-fixture
+        speech_app_id: local-fixture
+        speech_api_key: local-fixture
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: VolcTenant
+    metadata:
+      id: recovery-volc
+    spec:
+      credential_id: recovery-volc
+      endpoint: FIXTURE_ENDPOINT/api/v3
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Model
+    metadata:
+      id: recovery-audio
+    spec:
+      kind: llm
+      source: manual
+      provider:
+        kind: volc-tenant
+        id: recovery-volc
+      provider_data:
+        api_mode: chat_completions
+        upstream_model: doubao-seed-2-1-lite-260915
+        support_text_only: true
+        use_system_role: true
+        thinking_param: thinking.type
+        default_thinking_level: disabled
+        support_tool_calls: true
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Model
+    metadata:
+      id: recovery-asr
+    spec:
+      kind: asr
+      source: manual
+      provider:
+        kind: volc-tenant
+        id: recovery-volc
+      provider_data:
+        api_mode: asr
+        resource_id: volc.bigasr.sauc.duration
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Credential
+    metadata:
+      id: recovery-speech
+    spec:
+      provider: minimax
+      body:
+        api_key: local-protocol-fixture
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: MiniMaxTenant
+    metadata:
+      id: recovery-speech
+    spec:
+      credential_id: recovery-speech
+      base_url: FIXTURE_ENDPOINT
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Voice
+    metadata:
+      id: recovery-speech
+    spec:
+      source: manual
+      provider:
+        kind: minimax-tenant
+        id: recovery-speech
+      provider_data:
+        voice_id: recovery
+        model: protocol-fixture
+        format: ogg_opus
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Tool
+    metadata:
+      id: h106-voice-web-search
+    spec:
+      type: http_request
+      invoke_name: h106_voice_web_search
+      enabled: true
+      input_schema:
+        type: object
+        properties:
+          query:
+            type: string
+          search_type:
+            type: string
+            enum:
+            - web
+          count:
+            type: integer
+            enum:
+            - 3
+          time_range:
+            anyOf:
+            - type: string
+              enum:
+              - OneDay
+              - OneWeek
+              - OneMonth
+              - OneYear
+            - type: 'null'
+        required:
+        - query
+        - search_type
+        - count
+        additionalProperties: false
+      http:
+        url: https://giztest.invalid/search
+        method: POST
+        auth:
+          method: none
+        body:
+        - argument_pointer: /query
+          target: /Query
+          required: true
+        - argument_pointer: /search_type
+          target: /SearchType
+          required: true
+        - argument_pointer: /count
+          target: /Count
+          required: true
+        - argument_pointer: /time_range
+          target: /TimeRange
+          required: false
+        timeout: 2s
+        max_response_bytes: 2048
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: Workflow
+    metadata:
+      id: h106-tiga-seed-chat
+    spec:
+      driver: eino
+      eino:
+        voice_adapter:
+          default_voice: speech
+        graph:
+          name: recovery
+          compile:
+            node_trigger_mode: any_predecessor
+            max_run_steps: 6
+          state:
+            fields:
+            - name: answer
+              type: string
+              merge: replace
+          nodes:
+          - id: answer
+            type: chat_model
+            model: llm
+            max_tokens: 512
+            inputs:
+              messages:
+                from: input.messages
+            outputs:
+              text: answer
+          edges:
+          - from: start
+            to: answer
+          - from: answer
+            to: end
+          branches: []
+          outputs:
+          - node: answer
+            field: answer
+            name: assistant
+            mime_type: text/plain
+            primary: true
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: RuntimeProfile
+    metadata:
+      id: h106-tiga
+    spec:
+      resources:
+        models:
+          llm:
+            resource_id: recovery-audio
+            i18n:
+              en:
+                display_name: Chat
+              zh-CN:
+                display_name: 聊天
+          asr:
+            resource_id: recovery-asr
+            i18n:
+              en:
+                display_name: ASR
+              zh-CN:
+                display_name: 识别
+        voices:
+          speech:
+            resource_id: recovery-speech
+            i18n:
+              en:
+                display_name: Speech
+              zh-CN:
+                display_name: 语音
+        mcp_servers:
+          litelink:
+            endpoint: FIXTURE_MCP
+            refresh_interval: 5m
+        tools:
+          web.search:
+            resource_id: h106-voice-web-search
+            i18n:
+              en:
+                display_name: Search
+              zh-CN:
+                display_name: 联网搜索
+          workflow.switch:
+            client_tool:
+              name: run.workspace.set
+            i18n:
+              en:
+                display_name: Switch
+              zh-CN:
+                display_name: 切换程序
+      workflows:
+        chat:
+          resource_id: h106-tiga-seed-chat
+          i18n:
+            en:
+              display_name: Chat
+            zh-CN:
+              display_name: 聊天
+          ptt_asr_model: asr
+          realtime_asr_model: asr
+          toolkit:
+            tool_names:
+            - workflow.switch
+            - web.search
+          mcp:
+            litelink:
+              resources: false
+              tools:
+              - search_catalog
+        story:
+          resource_id: h106-tiga-seed-chat
+          i18n:
+            en:
+              display_name: Story
+            zh-CN:
+              display_name: 故事
+          ptt_asr_model: asr
+          realtime_asr_model: asr
+          toolkit: {tool_names: [workflow.switch, web.search]}
+          mcp: {litelink: {resources: false, tools: [search_catalog]}}
+  - apiVersion: gizclaw.admin/v1alpha1
+    kind: RegistrationToken
+    metadata:
+      id: h106-voice-test
+    spec:
+      token: FIXTURE_TOKEN
+      runtime_profile_id: h106-tiga

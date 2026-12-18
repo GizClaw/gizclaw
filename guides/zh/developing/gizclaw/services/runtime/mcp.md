@@ -95,6 +95,16 @@ are not automatically inserted into prompts and do not execute from structured
 output nodes. Resource subscriptions and MCP prompts are not part of this
 integration.
 
+H106 Tiga、Zero 和 Tiga OneNET 的 Seed 聊天每轮最多调用 10 次工具，所有工具共用额度。
+模型输出的工具参数无法解析为 JSON 时，在本轮尚未输出回复的情况下可重新生成一次。
+用尽调用额度后，模型只能根据已收到的结果回答。语音回归覆盖无目标和有目标时的程序切换、
+联网搜索、专辑请求纠错、连续错误及下一轮恢复。用下面的命令运行本地 Server、Edge、WebRTC
+和 Eino 流程，识别、合成、模型和远端搜索由本地协议测试服务提供。
+
+```sh
+go test ./cmd/internal/server -run '^TestH106ToolRecoveryGiztest$' -count=1
+```
+
 ## Validation
 
 Local MCP and model HTTP fixtures cover shared caches, refresh visibility,

@@ -150,6 +150,16 @@ func BindingSchema(profile apitypes.RuntimeProfile, binding apitypes.RuntimeProf
 // Resolve retains configured, unavailable entries for discovery. An explicit
 // selection restricts the list; nil means all configured bindings.
 func (c *Catalog) Resolve(ctx context.Context, owner string, profile apitypes.RuntimeProfile, selection *[]string) ([]Tool, error) {
+	return c.resolve(ctx, owner, profile, selection, nil)
+}
+
+// ResolveForModel narrows declarations and dispatch to currently reachable
+// targets. Peer discovery still reports installation before any Workspace exists.
+func (c *Catalog) ResolveForModel(ctx context.Context, owner string, profile apitypes.RuntimeProfile, selection []string, workspaceID string) ([]Tool, error) {
+	return c.resolve(ctx, owner, profile, &selection, &workspaceID)
+}
+
+func (c *Catalog) resolve(ctx context.Context, owner string, profile apitypes.RuntimeProfile, selection *[]string, modelWorkspace *string) ([]Tool, error) {
 	if profile.Spec.Resources.Tools == nil {
 		return []Tool{}, nil
 	}
@@ -169,6 +179,7 @@ func (c *Catalog) Resolve(ctx context.Context, owner string, profile apitypes.Ru
 			return nil, err
 		}
 	}
+	var switchBindings apitypes.RuntimeProfileWorkflows
 	result := make([]Tool, 0, len(aliases))
 	names := make(map[string]string)
 	for _, alias := range aliases {
@@ -184,7 +195,20 @@ func (c *Catalog) Resolve(ctx context.Context, owner string, profile apitypes.Ru
 		}
 		names[name] = alias
 		binding := (*profile.Spec.Resources.Tools)[alias]
-		source, target, schema, err := BindingSchema(profile, binding)
+		scope := profile
+		if modelWorkspace != nil && binding.ClientTool != nil && binding.ClientTool.Name == "run.workspace.set" {
+			if switchBindings == nil {
+				switchBindings = reachableWorkflows(ctx, devices, profile.Spec.Workflows, *modelWorkspace)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if len(switchBindings) == 0 {
+				continue
+			}
+			scope.Spec.Workflows = switchBindings
+		}
+		source, target, schema, err := BindingSchema(scope, binding)
 		tool := Tool{Alias: alias, FunctionName: name, Binding: binding, Source: source, Target: target, Schema: schema}
 		if text, ok := binding.I18n["zh-CN"]; ok {
 			tool.Description = text.DisplayName
@@ -193,12 +217,12 @@ func (c *Catalog) Resolve(ctx context.Context, owner string, profile apitypes.Ru
 			}
 			if binding.ClientTool != nil && binding.ClientTool.Name == "run.workspace.set" {
 				aliases := []string{}
-				for alias := range profile.Spec.Workflows {
+				for alias := range scope.Spec.Workflows {
 					aliases = append(aliases, alias)
 				}
 				slices.Sort(aliases)
 				for _, alias := range aliases {
-					text := profile.Spec.Workflows[alias].I18n["zh-CN"]
+					text := scope.Spec.Workflows[alias].I18n["zh-CN"]
 					tool.Description += "; " + alias + " = " + text.DisplayName
 					if text.Description != nil {
 						tool.Description += " (" + *text.Description + ")"
@@ -226,6 +250,9 @@ func (c *Catalog) Resolve(ctx context.Context, owner string, profile apitypes.Ru
 			} else {
 				tool.HTTP = &resource
 				tool.Schema = resource.InputSchema
+				if modelWorkspace != nil {
+					tool.applySearchDefaults()
+				}
 				tool.Supported, tool.Online = true, true
 				tool.Available = resource.Enabled
 				if !resource.Enabled {
@@ -245,6 +272,28 @@ func (c *Catalog) Resolve(ctx context.Context, owner string, profile apitypes.Ru
 		result = append(result, tool)
 	}
 	return result, nil
+}
+
+// A missing or failed owner lookup removes only the switch tool. The snapshot
+// is scoped to this resolution, including when rechecking an invocation.
+func reachableWorkflows(ctx context.Context, devices Devices, bindings apitypes.RuntimeProfileWorkflows, workspaceID string) apitypes.RuntimeProfileWorkflows {
+	selected := make(apitypes.RuntimeProfileWorkflows)
+	source, ok := devices.(interface {
+		SwitchWorkflows(context.Context, string) ([]string, error)
+	})
+	if !ok {
+		return selected
+	}
+	targets, err := source.SwitchWorkflows(ctx, workspaceID)
+	if err != nil {
+		return selected
+	}
+	for _, alias := range targets {
+		if binding, ok := bindings[alias]; ok {
+			selected[alias] = binding
+		}
+	}
+	return selected
 }
 
 // WorkflowBinding resolves the exact Profile alias or its unique resource-id
@@ -304,20 +353,14 @@ func Selection(profile apitypes.RuntimeProfile, workflowName, workflowID string,
 // ValidateArguments rejects malformed, extra or missing model parameters before
 // any transport executes. Validation errors never include argument values.
 func ValidateArguments(tool Tool, args json.RawMessage) error {
-	var value map[string]any
-	if len(args) == 0 {
-		args = json.RawMessage(`{}`)
+	value, err := argumentObject(args)
+	if err != nil {
+		return err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(args))
-	if err := validateJSONValue(decoder, 0); err != nil {
-		return errors.New("Tool arguments are malformed or contain duplicate keys")
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return errors.New("Tool arguments contain trailing data")
-	}
-	if err := json.Unmarshal(args, &value); err != nil || value == nil {
-		return errors.New("Tool arguments must be a JSON object")
-	}
+	return validateObject(tool, value)
+}
+
+func validateObject(tool Tool, value map[string]any) error {
 	resolved, err := tool.Schema.Resolve(nil)
 	if err != nil {
 		return errors.New("Tool input schema is invalid")
@@ -326,6 +369,24 @@ func ValidateArguments(tool Tool, args json.RawMessage) error {
 		return argumentError(&tool.Schema, value)
 	}
 	return nil
+}
+
+func argumentObject(args json.RawMessage) (map[string]any, error) {
+	var value map[string]any
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(args))
+	if err := validateJSONValue(decoder, 0); err != nil {
+		return nil, errors.New("Tool arguments are malformed or contain duplicate keys")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("Tool arguments contain trailing data")
+	}
+	if err := json.Unmarshal(args, &value); err != nil || value == nil {
+		return nil, errors.New("Tool arguments must be a JSON object")
+	}
+	return value, nil
 }
 
 // Validate each nested object before decoding; JSON's last-key-wins behavior
