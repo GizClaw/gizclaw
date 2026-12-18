@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tikv/client-go/v2/config/retry"
@@ -29,6 +31,12 @@ const (
 	// DefaultTiKVGCLeaseDuration bounds how long one cluster member retains
 	// exclusive GC ownership across servers sharing a TiKV cluster.
 	DefaultTiKVGCLeaseDuration = 5 * time.Minute
+	// DefaultTiKVGCPropagationWait allows client-go readers to refresh or expire
+	// their cached transaction safe point (tikv.GcStateCacheInterval) before
+	// locks are resolved and physical GC advances.
+	DefaultTiKVGCPropagationWait = tikv.GcStateCacheInterval
+
+	tiKVGCWorkerServiceID = "gc_worker"
 )
 
 // TiKVGCOptions configures one TiKV MVCC GC safe-point pass.
@@ -39,6 +47,11 @@ type TiKVGCOptions struct {
 	// LeaseDuration bounds the distributed GC lease held across shared servers.
 	// Zero selects DefaultTiKVGCLeaseDuration.
 	LeaseDuration time.Duration
+	// PropagationWait bounds how long a GC pass waits after publishing a
+	// transaction safe point so client-go safe-point caches refresh or expire
+	// before locks are resolved and physical GC advances. Zero selects
+	// DefaultTiKVGCPropagationWait.
+	PropagationWait time.Duration
 	// Owner identifies the caller claiming the GC lease. Empty generates a
 	// random token.
 	Owner string
@@ -84,14 +97,28 @@ func randomGCLeaseOwner() string {
 	return hex.EncodeToString(raw[:])
 }
 
+type txnSafePointResult struct {
+	safePoint uint64
+	previous  uint64
+}
+
 type tiKVGCOps struct {
 	getPhysicalMillis   func(context.Context) (int64, error)
 	acquireLease        func(context.Context, int64, time.Duration, string) (bool, error)
 	releaseLease        func(context.Context, string)
-	advanceTxnSafePoint func(context.Context, uint64) (safePoint uint64, previous uint64, err error)
+	advanceTxnSafePoint func(context.Context, uint64) (txnSafePointResult, error)
+	waitPropagation     func(context.Context, time.Duration) error
 	resolveLocks        func(context.Context, uint64) (int, error)
 	verifyNoLocks       func(context.Context, uint64) error
 	updateGCSafePoint   func(context.Context, uint64) (uint64, error)
+}
+
+type txnSafePointOps struct {
+	gcV2Unavailable          *atomic.Bool
+	advanceV2                func(context.Context, uint64) (newSafePoint uint64, oldSafePoint uint64, err error)
+	updateServiceGCSafePoint func(context.Context, string, int64, uint64) (uint64, error)
+	getSavedSafePoint        func(string) (string, error)
+	putSavedSafePoint        func(string, string) error
 }
 
 // AdvanceGCSafePoint coordinates one cluster-wide TiKV MVCC GC pass. It claims
@@ -114,9 +141,10 @@ func (s *TiKV) AdvanceGCSafePoint(ctx context.Context, opts TiKVGCOptions) (TiKV
 		},
 		acquireLease: s.acquireGCLease,
 		releaseLease: s.releaseGCLease,
-		advanceTxnSafePoint: func(ctx context.Context, target uint64) (uint64, uint64, error) {
+		advanceTxnSafePoint: func(ctx context.Context, target uint64) (txnSafePointResult, error) {
 			return s.advanceTxnSafePoint(ctx, target)
 		},
+		waitPropagation: waitForContext,
 		resolveLocks: func(ctx context.Context, safePoint uint64) (int, error) {
 			resolver := tikv.NewRegionLockResolver("gizclaw-gc", s.client)
 			stat, err := tikv.ResolveLocksForRange(
@@ -166,6 +194,13 @@ func advanceGCSafePoint(ctx context.Context, ops tiKVGCOps, opts TiKVGCOptions) 
 	if leaseDuration <= 0 {
 		return TiKVGCResult{}, fmt.Errorf("kv: tikv gc lease duration %s must be positive", leaseDuration)
 	}
+	propagationWait := opts.PropagationWait
+	if propagationWait == 0 {
+		propagationWait = DefaultTiKVGCPropagationWait
+	}
+	if propagationWait < 0 {
+		return TiKVGCResult{}, fmt.Errorf("kv: tikv gc propagation wait %s cannot be negative", propagationWait)
+	}
 	owner := strings.TrimSpace(opts.Owner)
 	if owner == "" {
 		owner = randomGCLeaseOwner()
@@ -198,14 +233,23 @@ func advanceGCSafePoint(ctx context.Context, ops tiKVGCOps, opts TiKVGCOptions) 
 		}
 	}()
 
-	txnSafePoint, prevSaved, err := ops.advanceTxnSafePoint(ctx, targetSafePoint)
+	txnRes, err := ops.advanceTxnSafePoint(ctx, targetSafePoint)
 	if err != nil {
 		return TiKVGCResult{}, err
 	}
+	txnSafePoint := min(txnRes.safePoint, targetSafePoint)
 	if txnSafePoint == 0 {
 		return TiKVGCResult{}, errors.New("kv: tikv gc transaction safe point remained zero")
 	}
-	txnSafePoint = min(txnSafePoint, targetSafePoint)
+	if propagationWait > 0 {
+		waitFn := ops.waitPropagation
+		if waitFn == nil {
+			waitFn = waitForContext
+		}
+		if err := waitFn(ctx, propagationWait); err != nil {
+			return TiKVGCResult{}, err
+		}
+	}
 
 	resolvedRegions, err := ops.resolveLocks(ctx, txnSafePoint)
 	if err != nil {
@@ -222,7 +266,7 @@ func advanceGCSafePoint(ctx context.Context, ops tiKVGCOps, opts TiKVGCOptions) 
 	succeeded = true
 	return TiKVGCResult{
 		SafePoint:       gcSafePoint,
-		PreviousSaved:   prevSaved,
+		PreviousSaved:   txnRes.previous,
 		ResolvedRegions: resolvedRegions,
 	}, nil
 }
@@ -268,41 +312,98 @@ func (s *TiKV) releaseGCLease(ctx context.Context, owner string) {
 	})
 }
 
-func (s *TiKV) advanceTxnSafePoint(ctx context.Context, target uint64) (uint64, uint64, error) {
+func (s *TiKV) advanceTxnSafePoint(ctx context.Context, target uint64) (txnSafePointResult, error) {
 	pdClient := s.client.GetPDClient()
-	if !s.gcV2Unavailable.Load() {
-		res, err := pdClient.GetGCInternalController(constants.NullKeyspaceID).AdvanceTxnSafePoint(ctx, target)
+	var getSaved func(string) (string, error)
+	var putSaved func(string, string) error
+	if spkv := s.client.GetSafePointKV(); spkv != nil {
+		getSaved = spkv.Get
+		putSaved = spkv.Put
+	}
+	return advanceTxnSafePointWith(ctx, txnSafePointOps{
+		gcV2Unavailable: &s.gcV2Unavailable,
+		advanceV2: func(ctx context.Context, target uint64) (uint64, uint64, error) {
+			res, err := pdClient.GetGCInternalController(constants.NullKeyspaceID).AdvanceTxnSafePoint(ctx, target)
+			if err != nil {
+				return 0, 0, err
+			}
+			return res.NewTxnSafePoint, res.OldTxnSafePoint, nil
+		},
+		updateServiceGCSafePoint: func(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error) {
+			//nolint:staticcheck // UpdateServiceGCSafePoint is the PD 8.5 service safe-point API used when GC states v2 is unavailable.
+			return pdClient.UpdateServiceGCSafePoint(ctx, serviceID, ttl, safePoint)
+		},
+		getSavedSafePoint: getSaved,
+		putSavedSafePoint: putSaved,
+	}, target)
+}
+
+func advanceTxnSafePointWith(ctx context.Context, ops txnSafePointOps, target uint64) (txnSafePointResult, error) {
+	if ops.advanceV2 != nil && (ops.gcV2Unavailable == nil || !ops.gcV2Unavailable.Load()) {
+		newSP, oldSP, err := ops.advanceV2(ctx, target)
 		if err == nil {
-			effective := min(target, res.NewTxnSafePoint)
-			return effective, res.OldTxnSafePoint, nil
+			return txnSafePointResult{
+				safePoint: min(target, newSP),
+				previous:  oldSP,
+			}, nil
 		}
 		if !isUnimplementedRPCError(err) {
-			return 0, 0, tiKVError("gc advance txn safe point", err)
+			return txnSafePointResult{}, tiKVError("gc advance txn safe point", err)
 		}
-		s.gcV2Unavailable.Store(true)
+		if ops.gcV2Unavailable != nil {
+			ops.gcV2Unavailable.Store(true)
+		}
 	}
 
-	spkv := s.client.GetSafePointKV()
-	if spkv == nil {
-		return target, 0, nil
+	if ops.updateServiceGCSafePoint == nil {
+		return txnSafePointResult{}, errors.New("kv: tikv pd service safe point updater is nil")
 	}
-	savedStr, err := spkv.Get(tikv.GcSavedSafePoint)
+	minServiceSP, err := ops.updateServiceGCSafePoint(ctx, tiKVGCWorkerServiceID, math.MaxInt64, target)
 	if err != nil {
-		return 0, 0, tiKVError("gc read saved safe point", err)
+		return txnSafePointResult{}, tiKVError("gc update service safe point", err)
+	}
+	effective := min(target, minServiceSP)
+	if effective == 0 {
+		return txnSafePointResult{}, nil
+	}
+
+	if ops.getSavedSafePoint == nil || ops.putSavedSafePoint == nil {
+		return txnSafePointResult{safePoint: effective}, nil
+	}
+	savedStr, err := ops.getSavedSafePoint(tikv.GcSavedSafePoint)
+	if err != nil {
+		return txnSafePointResult{}, tiKVError("gc read saved safe point", err)
 	}
 	var prevSaved uint64
 	if savedStr != "" {
 		prevSaved, err = strconv.ParseUint(savedStr, 10, 64)
 		if err != nil {
-			return 0, 0, fmt.Errorf("kv: parse tikv saved safe point %q: %w", savedStr, err)
+			return txnSafePointResult{}, fmt.Errorf("kv: parse tikv saved safe point %q: %w", savedStr, err)
 		}
 	}
-	if target > prevSaved {
-		if err := spkv.Put(tikv.GcSavedSafePoint, strconv.FormatUint(target, 10)); err != nil {
-			return 0, prevSaved, tiKVError("gc write saved safe point", err)
+	if effective > prevSaved {
+		if err := ops.putSavedSafePoint(tikv.GcSavedSafePoint, strconv.FormatUint(effective, 10)); err != nil {
+			return txnSafePointResult{previous: prevSaved}, tiKVError("gc write saved safe point", err)
 		}
 	}
-	return target, prevSaved, nil
+	return txnSafePointResult{
+		safePoint: effective,
+		previous:  prevSaved,
+	}, nil
+}
+
+func waitForContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *TiKV) verifyNoLocksBefore(ctx context.Context, safePoint uint64) error {

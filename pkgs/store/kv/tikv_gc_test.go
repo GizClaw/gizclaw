@@ -3,11 +3,15 @@ package kv
 import (
 	"context"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestTiKVGCLeaseEncoding(t *testing.T) {
@@ -42,12 +46,19 @@ func TestAdvanceGCSafePointLifecycle(t *testing.T) {
 			return true, nil
 		},
 		releaseLease: func(context.Context, string) { released = true },
-		advanceTxnSafePoint: func(_ context.Context, target uint64) (uint64, uint64, error) {
+		advanceTxnSafePoint: func(_ context.Context, target uint64) (txnSafePointResult, error) {
 			order = append(order, "txn-sp")
 			if target != expectedSafePoint {
 				t.Fatalf("target=%d want=%d", target, expectedSafePoint)
 			}
-			return target, 123, nil
+			return txnSafePointResult{safePoint: target, previous: 123}, nil
+		},
+		waitPropagation: func(_ context.Context, d time.Duration) error {
+			order = append(order, "wait")
+			if d != DefaultTiKVGCPropagationWait {
+				t.Fatalf("wait=%s want=%s", d, DefaultTiKVGCPropagationWait)
+			}
+			return nil
 		},
 		resolveLocks: func(_ context.Context, sp uint64) (int, error) {
 			order = append(order, "resolve")
@@ -79,7 +90,7 @@ func TestAdvanceGCSafePointLifecycle(t *testing.T) {
 	if released {
 		t.Fatal("successful pass released its lease early")
 	}
-	if got := strings.Join(order, ","); got != "ts,lease,txn-sp,resolve,verify,pd-gc" {
+	if got := strings.Join(order, ","); got != "ts,lease,txn-sp,wait,resolve,verify,pd-gc" {
 		t.Fatalf("step order = %s", got)
 	}
 }
@@ -90,9 +101,9 @@ func TestAdvanceGCSafePointSkipsWhenLeaseHeld(t *testing.T) {
 		getPhysicalMillis: func(context.Context) (int64, error) { return nowMillis, nil },
 		acquireLease:      func(context.Context, int64, time.Duration, string) (bool, error) { return false, nil },
 		releaseLease:      func(context.Context, string) { t.Fatal("must not release unacquired lease") },
-		advanceTxnSafePoint: func(context.Context, uint64) (uint64, uint64, error) {
+		advanceTxnSafePoint: func(context.Context, uint64) (txnSafePointResult, error) {
 			t.Fatal("must not advance txn safe point without lease")
-			return 0, 0, nil
+			return txnSafePointResult{}, nil
 		},
 		resolveLocks: func(context.Context, uint64) (int, error) {
 			t.Fatal("must not resolve locks without lease")
@@ -119,12 +130,15 @@ func TestAdvanceGCSafePointRefusesPDAdvanceWhenLocksRemainAndReleasesLease(t *te
 	var releasedOwner string
 	pdCalled := false
 	ops := tiKVGCOps{
-		getPhysicalMillis:   func(context.Context) (int64, error) { return nowMillis, nil },
-		acquireLease:        func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
-		releaseLease:        func(_ context.Context, owner string) { releasedOwner = owner },
-		advanceTxnSafePoint: func(_ context.Context, target uint64) (uint64, uint64, error) { return target, 0, nil },
-		resolveLocks:        func(context.Context, uint64) (int, error) { return 10, nil },
-		verifyNoLocks:       func(context.Context, uint64) error { return errors.New("lock still present") },
+		getPhysicalMillis: func(context.Context) (int64, error) { return nowMillis, nil },
+		acquireLease:      func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
+		releaseLease:      func(_ context.Context, owner string) { releasedOwner = owner },
+		advanceTxnSafePoint: func(_ context.Context, target uint64) (txnSafePointResult, error) {
+			return txnSafePointResult{safePoint: target}, nil
+		},
+		waitPropagation: func(context.Context, time.Duration) error { return nil },
+		resolveLocks:    func(context.Context, uint64) (int, error) { return 10, nil },
+		verifyNoLocks:   func(context.Context, uint64) error { return errors.New("lock still present") },
 		updateGCSafePoint: func(_ context.Context, sp uint64) (uint64, error) {
 			pdCalled = true
 			return sp, nil
@@ -148,11 +162,14 @@ func TestAdvanceGCSafePointClampsToBlockedTxnSafePoint(t *testing.T) {
 	blocked := oracle.ComposeTS(nowMillis-(30*time.Minute).Milliseconds(), 0)
 	var pdGot uint64
 	ops := tiKVGCOps{
-		getPhysicalMillis:   func(context.Context) (int64, error) { return nowMillis, nil },
-		acquireLease:        func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
-		advanceTxnSafePoint: func(context.Context, uint64) (uint64, uint64, error) { return blocked, 0, nil },
-		resolveLocks:        func(_ context.Context, sp uint64) (int, error) { return 1, nil },
-		verifyNoLocks:       func(_ context.Context, sp uint64) error { return nil },
+		getPhysicalMillis: func(context.Context) (int64, error) { return nowMillis, nil },
+		acquireLease:      func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
+		advanceTxnSafePoint: func(context.Context, uint64) (txnSafePointResult, error) {
+			return txnSafePointResult{safePoint: blocked}, nil
+		},
+		waitPropagation: func(context.Context, time.Duration) error { return nil },
+		resolveLocks:    func(_ context.Context, sp uint64) (int, error) { return 1, nil },
+		verifyNoLocks:   func(_ context.Context, sp uint64) error { return nil },
 		updateGCSafePoint: func(_ context.Context, sp uint64) (uint64, error) {
 			pdGot = sp
 			return sp, nil
@@ -178,7 +195,230 @@ func TestAdvanceGCSafePointValidatesOptions(t *testing.T) {
 	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{LeaseDuration: -time.Second}); err == nil {
 		t.Fatal("accepted negative lease duration")
 	}
+	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{PropagationWait: -time.Second}); err == nil {
+		t.Fatal("accepted negative propagation wait")
+	}
 	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{}); err == nil {
 		t.Fatal("accepted physical timestamp behind lifetime")
+	}
+}
+
+func TestAdvanceLegacyTxnSafePointHonorsServiceSafePointAndWaits(t *testing.T) {
+	nowMillis := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).UnixMilli()
+	target := oracle.ComposeTS(nowMillis-DefaultTiKVGCLifetime.Milliseconds(), 0)
+	prevSaved := oracle.ComposeTS(nowMillis-(2*time.Hour).Milliseconds(), 0)
+	serviceBarrier := oracle.ComposeTS(nowMillis-(45*time.Minute).Milliseconds(), 0)
+
+	var v2Unavailable atomic.Bool
+	var order []string
+	var savedValue string
+	var gotWait time.Duration
+	var resolveSP, verifySP, pdSP uint64
+
+	ops := tiKVGCOps{
+		getPhysicalMillis: func(context.Context) (int64, error) {
+			order = append(order, "ts")
+			return nowMillis, nil
+		},
+		acquireLease: func(context.Context, int64, time.Duration, string) (bool, error) {
+			order = append(order, "lease")
+			return true, nil
+		},
+		advanceTxnSafePoint: func(ctx context.Context, gotTarget uint64) (txnSafePointResult, error) {
+			return advanceTxnSafePointWith(ctx, txnSafePointOps{
+				gcV2Unavailable: &v2Unavailable,
+				advanceV2: func(context.Context, uint64) (uint64, uint64, error) {
+					order = append(order, "v2")
+					return 0, 0, errors.New("rpc error: code = Unimplemented desc = unknown method AdvanceTxnSafePoint")
+				},
+				updateServiceGCSafePoint: func(_ context.Context, serviceID string, ttl int64, sp uint64) (uint64, error) {
+					order = append(order, "service-sp")
+					if serviceID != tiKVGCWorkerServiceID || ttl != math.MaxInt64 || sp != target {
+						t.Fatalf("service sp args = id:%q ttl:%d sp:%d want target:%d", serviceID, ttl, sp, target)
+					}
+					return serviceBarrier, nil
+				},
+				getSavedSafePoint: func(key string) (string, error) {
+					if key != tikv.GcSavedSafePoint {
+						t.Fatalf("unexpected key %q", key)
+					}
+					return strconv.FormatUint(prevSaved, 10), nil
+				},
+				putSavedSafePoint: func(key, value string) error {
+					order = append(order, "etcd-put")
+					if key != tikv.GcSavedSafePoint {
+						t.Fatalf("unexpected key %q", key)
+					}
+					savedValue = value
+					return nil
+				},
+			}, gotTarget)
+		},
+		waitPropagation: func(_ context.Context, d time.Duration) error {
+			order = append(order, "wait")
+			gotWait = d
+			return nil
+		},
+		resolveLocks: func(_ context.Context, sp uint64) (int, error) {
+			order = append(order, "resolve")
+			resolveSP = sp
+			return 12, nil
+		},
+		verifyNoLocks: func(_ context.Context, sp uint64) error {
+			order = append(order, "verify")
+			verifySP = sp
+			return nil
+		},
+		updateGCSafePoint: func(_ context.Context, sp uint64) (uint64, error) {
+			order = append(order, "pd-gc")
+			pdSP = sp
+			return sp, nil
+		},
+	}
+
+	res, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{Owner: "node-legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v2Unavailable.Load() {
+		t.Fatal("expected gcV2Unavailable to be cached after Unimplemented")
+	}
+	if savedValue != strconv.FormatUint(serviceBarrier, 10) {
+		t.Fatalf("savedValue=%q want=%d", savedValue, serviceBarrier)
+	}
+	if gotWait != DefaultTiKVGCPropagationWait || DefaultTiKVGCPropagationWait != tikv.GcStateCacheInterval {
+		t.Fatalf("wait=%s default=%s cache=%s", gotWait, DefaultTiKVGCPropagationWait, tikv.GcStateCacheInterval)
+	}
+	if resolveSP != serviceBarrier || verifySP != serviceBarrier || pdSP != serviceBarrier || res.SafePoint != serviceBarrier {
+		t.Fatalf("clamped safe point mismatch: resolve=%d verify=%d pd=%d res=%+v want=%d",
+			resolveSP, verifySP, pdSP, res, serviceBarrier)
+	}
+	if res.PreviousSaved != prevSaved {
+		t.Fatalf("previous=%d want=%d", res.PreviousSaved, prevSaved)
+	}
+	if got := strings.Join(order, ","); got != "ts,lease,v2,service-sp,etcd-put,wait,resolve,verify,pd-gc" {
+		t.Fatalf("step order = %s", got)
+	}
+}
+
+func TestAdvanceLegacyTxnSafePointServiceErrorsAndMonotonicSaved(t *testing.T) {
+	t.Run("service update failure aborts before etcd write", func(t *testing.T) {
+		putCalled := false
+		_, err := advanceTxnSafePointWith(t.Context(), txnSafePointOps{
+			updateServiceGCSafePoint: func(context.Context, string, int64, uint64) (uint64, error) {
+				return 0, errors.New("pd unavailable")
+			},
+			getSavedSafePoint: func(string) (string, error) {
+				t.Fatal("must not read etcd after service safe point failure")
+				return "", nil
+			},
+			putSavedSafePoint: func(string, string) error {
+				putCalled = true
+				return nil
+			},
+		}, 1000)
+		if err == nil || putCalled {
+			t.Fatalf("err=%v putCalled=%v", err, putCalled)
+		}
+	})
+
+	t.Run("zero service safe point does not write etcd or advance gc", func(t *testing.T) {
+		nowMillis := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).UnixMilli()
+		putCalled := false
+		waitCalled := false
+		resolveCalled := false
+		ops := tiKVGCOps{
+			getPhysicalMillis: func(context.Context) (int64, error) { return nowMillis, nil },
+			acquireLease:      func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
+			advanceTxnSafePoint: func(ctx context.Context, target uint64) (txnSafePointResult, error) {
+				return advanceTxnSafePointWith(ctx, txnSafePointOps{
+					updateServiceGCSafePoint: func(context.Context, string, int64, uint64) (uint64, error) {
+						return 0, nil
+					},
+					putSavedSafePoint: func(string, string) error {
+						putCalled = true
+						return nil
+					},
+				}, target)
+			},
+			waitPropagation: func(context.Context, time.Duration) error {
+				waitCalled = true
+				return nil
+			},
+			resolveLocks: func(context.Context, uint64) (int, error) {
+				resolveCalled = true
+				return 0, nil
+			},
+			verifyNoLocks:     func(context.Context, uint64) error { return nil },
+			updateGCSafePoint: func(context.Context, uint64) (uint64, error) { return 0, nil },
+		}
+		if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{}); err == nil {
+			t.Fatal("expected error when service safe point clamps to zero")
+		}
+		if putCalled || waitCalled || resolveCalled {
+			t.Fatalf("put=%v wait=%v resolve=%v", putCalled, waitCalled, resolveCalled)
+		}
+	})
+
+	t.Run("clamped safe point behind saved does not regress etcd", func(t *testing.T) {
+		putCalled := false
+		res, err := advanceTxnSafePointWith(t.Context(), txnSafePointOps{
+			updateServiceGCSafePoint: func(context.Context, string, int64, uint64) (uint64, error) {
+				return 500, nil
+			},
+			getSavedSafePoint: func(string) (string, error) { return "600", nil },
+			putSavedSafePoint: func(string, string) error {
+				putCalled = true
+				return nil
+			},
+		}, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if putCalled || res.safePoint != 500 || res.previous != 600 {
+			t.Fatalf("putCalled=%v res=%+v", putCalled, res)
+		}
+	})
+}
+
+func TestAdvanceGCSafePointCancelsDuringPropagationWaitAndReleasesLease(t *testing.T) {
+	nowMillis := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).UnixMilli()
+	ctx, cancel := context.WithCancel(t.Context())
+	var releasedOwner string
+	resolveCalled := false
+	pdCalled := false
+
+	ops := tiKVGCOps{
+		getPhysicalMillis: func(context.Context) (int64, error) { return nowMillis, nil },
+		acquireLease:      func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
+		releaseLease:      func(_ context.Context, owner string) { releasedOwner = owner },
+		advanceTxnSafePoint: func(_ context.Context, target uint64) (txnSafePointResult, error) {
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+			return txnSafePointResult{safePoint: target}, nil
+		},
+		waitPropagation: waitForContext,
+		resolveLocks: func(context.Context, uint64) (int, error) {
+			resolveCalled = true
+			return 0, nil
+		},
+		verifyNoLocks: func(context.Context, uint64) error { return nil },
+		updateGCSafePoint: func(context.Context, uint64) (uint64, error) {
+			pdCalled = true
+			return 0, nil
+		},
+	}
+
+	_, err := advanceGCSafePoint(ctx, ops, TiKVGCOptions{Owner: "node-cancel", PropagationWait: time.Hour})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v want context.Canceled", err)
+	}
+	if resolveCalled || pdCalled {
+		t.Fatalf("resolveCalled=%v pdCalled=%v after cancellation", resolveCalled, pdCalled)
+	}
+	if releasedOwner != "node-cancel" {
+		t.Fatalf("releasedOwner=%q want node-cancel", releasedOwner)
 	}
 }

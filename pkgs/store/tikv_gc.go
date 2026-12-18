@@ -14,7 +14,9 @@ const (
 	defaultTiKVGCInitialSpan  = time.Minute
 	defaultTiKVGCInterval     = 10 * time.Minute
 	defaultTiKVGCJitter       = time.Minute
-	defaultTiKVGCRunTimeout   = 2 * time.Minute
+	// Accommodate legacy safe-point cache propagation (100s) plus lock resolution
+	// while staying strictly below DefaultTiKVGCLeaseDuration (5m).
+	defaultTiKVGCRunTimeout = 4 * time.Minute
 )
 
 // Each registry TiKV root owns one cancellable MVCC GC worker alongside its

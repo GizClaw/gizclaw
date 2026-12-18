@@ -63,6 +63,7 @@ def _release_advisory_locks(db, cursor, keys) -> None:
         try:
             db.close()
         except Exception:
+            # Preserve the original unlock failure after best-effort close.
             pass
         raise
 
