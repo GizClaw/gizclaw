@@ -97,6 +97,18 @@ are not automatically inserted into prompts and do not execute from structured
 output nodes. Resource subscriptions and MCP prompts are not part of this
 integration.
 
+H106 Tiga, Zero and Tiga OneNET Seed chat share a limit of ten tool calls per
+turn across device, HTTP and MCP tools. A malformed JSON proposal can be
+regenerated once before reply text is emitted. After the limit, the model can
+only summarize confirmed results. The voice regression covers unavailable and
+available switch targets, search defaults, malformed album calls, repeated
+errors and recovery on the next turn. It runs local Server, Edge, WebRTC and
+Eino with protocol fixtures for recognition, synthesis, model and remote searches.
+
+```sh
+go test ./cmd/internal/server -run '^TestH106ToolRecoveryGiztest$' -count=1
+```
+
 ## Validation
 
 Local MCP and model HTTP fixtures cover shared caches, refresh visibility,

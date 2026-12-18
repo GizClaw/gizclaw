@@ -239,6 +239,10 @@ func (f *toolWaitNoticeFixture) chat(w http.ResponseWriter, r *http.Request) {
 			{"delta": map[string]any{}, "finish_reason": "tool_calls"},
 		}
 	}
+	writeToolChatStream(w, parts)
+}
+
+func writeToolChatStream(w http.ResponseWriter, parts []map[string]any) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	for _, part := range parts {
 		data, err := json.Marshal(map[string]any{"id": "tool-wait-notice", "object": "chat.completion.chunk", "model": "doubao-seed-2-1-lite-260915", "choices": []any{part}})

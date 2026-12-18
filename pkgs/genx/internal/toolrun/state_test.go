@@ -236,12 +236,18 @@ func TestStateUsesDefaultLimitAndInvalidCallsDoNotConsumeIt(t *testing.T) {
 		t.Fatalf("blank call error = %v", err)
 	}
 	for index := range genx.DefaultMaxToolCalls {
+		if state.Exhausted() {
+			t.Fatalf("budget ended before call %d", index+1)
+		}
 		if _, err := state.Invoke(t.Context(), genx.ToolCall{
 			ID:       fmt.Sprintf("call-%d", index),
 			FuncCall: &genx.FuncCall{Name: "echo", Arguments: `{}`},
 		}); err != nil {
 			t.Fatalf("Invoke(%d) error = %v", index, err)
 		}
+	}
+	if !state.Exhausted() {
+		t.Fatal("last admitted call did not exhaust budget")
 	}
 	if _, err := state.Invoke(t.Context(), genx.ToolCall{
 		ID: "overflow", FuncCall: &genx.FuncCall{Name: "echo", Arguments: `{}`},

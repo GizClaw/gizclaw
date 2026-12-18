@@ -49,20 +49,7 @@ func TestNativeAudioHistoryGiztest(t *testing.T) {
 	fixture := &nativeHistoryProtocol{}
 	provider := httptest.NewServer(http.HandlerFunc(fixture.serve))
 	t.Cleanup(provider.Close)
-	// The package's server tests are serial. Redirect only the SDK's SAUC
-	// socket to this local protocol fixture; no production injection is added.
-	original := websocket.DefaultDialer
-	dialer := *original
-	dialer.Proxy = nil
-	dialer.NetDialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if address != "openspeech.bytedance.com:443" {
-			return nil, fmt.Errorf("unexpected speech endpoint %q", address)
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, provider.Listener.Addr().String())
-	}
-	websocket.DefaultDialer = &dialer
-	t.Cleanup(func() { websocket.DefaultDialer = original })
-
+	useLocalSpeechSocket(t, provider)
 	withPeerControlServer(t, 8, func(ctx context.Context, _ *gizclaw.Server, admin *gizcli.Client, _, edgeURL string) {
 		root := filepath.Join("..", "..", "..", "tests", "gizclaw-e2e", "testdata", "native-audio-history")
 		data, err := os.ReadFile(filepath.Join(root, "resources.json"))
@@ -227,6 +214,40 @@ func (f *nativeHistoryProtocol) serve(w http.ResponseWriter, r *http.Request) {
 // asr implements the SAUC binary protocol used by the real ASR adapter. The
 // fixed recognition result depends only on which distinct recording arrived.
 func (f *nativeHistoryProtocol) asr(w http.ResponseWriter, r *http.Request) {
+	serveSpeechRecognition(w, r, func(audio []byte) string {
+		checksum := sha256.Sum256(audio)
+		f.mu.Lock()
+		f.audio = append(f.audio, checksum)
+		f.sections = 0
+		turn := len(f.audio)
+		f.mu.Unlock()
+		text := "first spoken question"
+		if turn > 1 {
+			text = "second spoken question"
+		}
+		return text
+	})
+}
+
+func useLocalSpeechSocket(t *testing.T, provider *httptest.Server) {
+	t.Helper()
+	// The package's server tests are serial. Redirect only the SDK's SAUC
+	// socket to this local protocol fixture; no production injection is added.
+	original := websocket.DefaultDialer
+	dialer := *original
+	dialer.Proxy = nil
+	dialer.NetDialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != "openspeech.bytedance.com:443" {
+			return nil, fmt.Errorf("unexpected speech endpoint %q", address)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, provider.Listener.Addr().String())
+	}
+	websocket.DefaultDialer = &dialer
+	t.Cleanup(func() { websocket.DefaultDialer = original })
+
+}
+
+func serveSpeechRecognition(w http.ResponseWriter, r *http.Request, recognize func([]byte) string) {
 	upgrader := websocket.Upgrader{}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -246,16 +267,7 @@ func (f *nativeHistoryProtocol) asr(w http.ResponseWriter, r *http.Request) {
 		if frame[1]&2 == 0 {
 			continue
 		}
-		checksum := sha256.Sum256(audio.Bytes())
-		f.mu.Lock()
-		f.audio = append(f.audio, checksum)
-		f.sections = 0
-		turn := len(f.audio)
-		f.mu.Unlock()
-		text := "first spoken question"
-		if turn > 1 {
-			text = "second spoken question"
-		}
+		text := recognize(audio.Bytes())
 		payload, err := json.Marshal(map[string]any{"audio_info": map[string]any{"duration": 500}, "result": map[string]any{"text": text}})
 		if err != nil {
 			return

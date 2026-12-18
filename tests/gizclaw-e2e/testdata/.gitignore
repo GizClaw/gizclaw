@@ -84,6 +84,8 @@
 !speaker-segments/
 !speaker-segments/*.json
 !speaker-segments/*.giztest.yaml
+!h106-tool-recovery/
+!h106-tool-recovery/*.yaml
 !runtime-profile/
 !runtime-profile/*.giztest.yaml
 !run-state-postgres/

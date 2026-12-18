@@ -121,6 +121,13 @@ func (f Factory) NewAgent(ctx context.Context, spec agenthost.Spec) (agenthost.A
 	if config.ToolInvoker == nil && spec.MCP != nil {
 		config.ToolInvoker = &agenthost.ToolkitInvoker{}
 	}
+	if config.ToolInvoker != nil {
+		switch spec.Workflow.Id {
+		case "h106-tiga-seed-chat", "h106-zero-seed-chat", "h106-tiga-one-net-seed-chat":
+			config.MaxToolCalls = 10
+			config.RecoverToolErrors = true
+		}
+	}
 	if spec.ToolVerificationModel != "" {
 		invoker, ok := config.ToolInvoker.(*agenthost.ToolkitInvoker)
 		if !ok {

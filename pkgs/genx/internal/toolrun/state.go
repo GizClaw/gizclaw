@@ -54,6 +54,14 @@ func New(invoker genx.ToolInvoker, maximum int) *State {
 	}
 }
 
+// Exhausted reports whether a model continuation should request a final
+// answer without tools. InvokeWithStart still checks admission under the lock.
+func (s *State) Exhausted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.count >= s.max
+}
+
 // Invoke reserves the call ID and budget before invoking the shared
 // ToolInvoker. The provider call ID never crosses the ToolInvoker boundary.
 func (s *State) Invoke(ctx context.Context, call genx.ToolCall) (genx.ToolResult, error) {
