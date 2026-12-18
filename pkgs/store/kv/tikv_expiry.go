@@ -23,8 +23,9 @@ func (s *TiKV) expiryKey(key Key, deadline int64) []byte {
 // is already absent there, it discards the uncommitted batch and rediscovers
 // once on the primary. The count reports index entries removed by a successful
 // commit, so repeated calls can make progress before historical reads advance.
-// It does not advance the cluster's MVCC GC safe point. Registry-backed stores
-// run this maintenance automatically; direct borrowers may call it themselves.
+// It deletes expired logical keys only; cluster MVCC GC is advanced separately
+// by AdvanceGCSafePoint. Registry-backed stores run both maintenance workers
+// automatically; direct borrowers may call them themselves.
 func (s *TiKV) PurgeExpired(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 || limit > 1024 {
 		return 0, errors.New("kv: tikv expiry batch limit must be between 1 and 1024")
