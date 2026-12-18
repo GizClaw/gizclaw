@@ -423,7 +423,7 @@ func (r ServiceResolver) resolveToolkit(ctx context.Context, ws apitypes.Workspa
 		return nil, nil
 	}
 	return &ToolkitInvoker{
-		Catalog: catalog, Credentials: r.ToolCredentials, HTTP: r.HTTPTools,
+		Catalog: catalog, Credentials: r.ToolCredentials, HTTP: r.HTTPTools, workspaceID: ws.Id,
 		Owner: func(ctx context.Context) (string, error) {
 			access, ok := resourceAccessFromContext(ctx)
 			if !ok {

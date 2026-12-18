@@ -237,6 +237,7 @@ func TestVerifiedToolResponseRetainsOutputByteLimit(t *testing.T) {
 type malformedToolChatModel struct {
 	*scriptedChatModel
 	failures, attempts int
+	partial            string
 	observed           [][]*schema.Message
 }
 
@@ -244,7 +245,10 @@ func (chat *malformedToolChatModel) Stream(ctx context.Context, input []*schema.
 	chat.observed = append(chat.observed, cloneMessages(input))
 	chat.attempts++
 	if chat.attempts <= chat.failures {
-		reader, writer := schema.Pipe[*schema.Message](1)
+		reader, writer := schema.Pipe[*schema.Message](2)
+		if chat.partial != "" {
+			writer.Send(schema.AssistantMessage(chat.partial, nil), nil)
+		}
 		writer.Send(nil, genx.ErrInvalidToolArguments)
 		writer.Close()
 		return reader, nil
@@ -285,7 +289,33 @@ func TestMalformedToolArgumentsRegenerateWithoutDispatchOrParameterRepair(t *tes
 	}
 }
 
-func TestMalformedToolArgumentsRemainBoundedAndRequireVerification(t *testing.T) {
+func TestMalformedToolArgumentsRetryOnceWithoutVerifier(t *testing.T) {
+	for _, failureCount := range []int{1, 2} {
+		chat := &malformedToolChatModel{failures: failureCount, scriptedChatModel: &scriptedChatModel{rounds: [][]*schema.Message{{schema.AssistantMessage("corrected", nil)}}}}
+		config := chatConfig(&componentMapResolver{chat: chat})
+		config.RecoverToolErrors = true
+		config.ToolInvoker = einoTestToolInvoker(func(string) (any, error) { t.Fatal("invalid arguments reached the invoker"); return nil, nil })
+		transformer, err := New(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err := transformer.Transform(t.Context(), textInput("requested"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := joinedText(drain(t, output))
+		_ = transformer.Close()
+		if chat.attempts != 2 || failureCount == 1 && text != "corrected" || failureCount == 2 && text != "" {
+			t.Fatalf("attempts=%d text=%q", chat.attempts, text)
+		}
+		msg := chat.observed[1][len(chat.observed[1])-1]
+		if msg.Role != schema.System || msg.Name != "tool_argument_feedback" || !strings.Contains(msg.Content, "invalid_arguments") {
+			t.Fatalf("feedback=%#v", msg)
+		}
+	}
+}
+
+func TestMalformedToolArgumentsDefaultRequiresVerification(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "verification absent", true: "bounded regeneration"}[enabled], func(t *testing.T) {
 			chat := &malformedToolChatModel{failures: 10, scriptedChatModel: &scriptedChatModel{}}
@@ -318,5 +348,25 @@ func TestMalformedToolArgumentsRemainBoundedAndRequireVerification(t *testing.T)
 				t.Fatalf("model attempts=%d want=%d", chat.attempts, wantAttempts)
 			}
 		})
+	}
+}
+
+func TestInvalidToolArgumentsDoNotReplayPublishedText(t *testing.T) {
+	chat := &malformedToolChatModel{failures: 3, partial: "already emitted", scriptedChatModel: &scriptedChatModel{}}
+	config := chatConfig(&componentMapResolver{chat: chat})
+	config.RecoverToolErrors = true
+	config.ToolInvoker = einoTestToolInvoker(func(string) (any, error) { t.Error("malformed proposal was dispatched"); return nil, nil })
+	transformer, err := New(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transformer.Close()
+	output, err := transformer.Transform(t.Context(), textInput("requested"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := drain(t, output)
+	if text := joinedText(chunks); text != "already emitted" || chat.attempts != 1 {
+		t.Fatalf("attempts=%d text=%q", chat.attempts, text)
 	}
 }

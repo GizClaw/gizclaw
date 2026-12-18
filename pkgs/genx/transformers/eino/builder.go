@@ -352,7 +352,8 @@ func addNativeComponentNode(
 		adapted := &streamingChatModel{
 			component: component, options: options, node: node, published: published,
 			toolInvoker: config.ToolInvoker, verifyToolResponse: config.VerifyToolResponse,
-			maxReplyBytes: config.Limits.MaxOutputBytes,
+			maxReplyBytes:     config.Limits.MaxOutputBytes,
+			recoverToolErrors: config.RecoverToolErrors,
 		}
 		if output := node.ChatModel.StructuredOutput; output != nil {
 			if _, ok := component.(StructuredChatModel); !ok {
@@ -483,6 +484,7 @@ type streamingChatModel struct {
 	published          []OutputDefinition
 	toolInvoker        genx.ToolInvoker
 	verifyToolResponse func(context.Context, genx.ToolConversation, string) (string, error)
+	recoverToolErrors  bool
 	maxReplyBytes      int
 	structuredSchema   *jsonschema.Resolved
 }
@@ -528,7 +530,12 @@ func (chatModel *streamingChatModel) Generate(
 		defer func() { _ = turnNotice.finish() }()
 	}
 	for {
-		tools, noticeTool, startTool, toolErr := einoToolCatalog(ctx, chatModel.toolInvoker, noticeAlias, startAlias)
+		invoker := chatModel.toolInvoker
+		exhausted := chatModel.recoverToolErrors && callState != nil && callState.Exhausted()
+		if exhausted {
+			invoker = nil
+		}
+		tools, noticeTool, startTool, toolErr := einoToolCatalog(ctx, invoker, noticeAlias, startAlias)
 		if toolErr != nil {
 			return nil, toolErr
 		}
@@ -538,6 +545,9 @@ func (chatModel *streamingChatModel) Generate(
 			})
 			if len(tools) == 0 {
 				availabilityMessage = &schema.Message{Role: schema.System, Name: "tool_availability", Content: "No Tools are currently available for this turn. You cannot execute an operation through a missing or unavailable Tool. Explain that the requested operation was not completed; do not claim success, promise an upcoming invocation, invent function names, or output tool-call markup. Ordinary conversation and knowledge answers remain possible."}
+				if exhausted {
+					availabilityMessage.Content = "The tool call limit for this turn has been reached. Do not call any more tools. Answer using only confirmed results and explain any incomplete operation."
+				}
 				messages = append(messages, availabilityMessage)
 			}
 		}
@@ -549,15 +559,23 @@ func (chatModel *streamingChatModel) Generate(
 		if streamErr != nil {
 			return nil, streamErr
 		}
+		before := content.Len()
 		chunks, streamErr := chatModel.receiveRound(reader, state, textField, &content, chatModel.verifyToolResponse == nil, turnNotice)
 		reader.Close()
-		if errors.Is(streamErr, genx.ErrInvalidToolArguments) && chatModel.verifyToolResponse != nil && corrections < 2 {
-			// The malformed proposal has not reached the invoker or wire history.
-			// Regenerate from the same user/results under the existing shared
-			// correction budget; never substitute or repair its parameters.
-			corrections++
-			messages = append(messages, &schema.Message{Role: schema.System, Name: "tool_argument_feedback", Content: "The previous model Tool proposal contained invalid JSON and was not executed. Generate a new valid JSON object under the actual Tool schema for only the authorized user request. Preserve current successful results, omit unrequested optional parameters, and do not claim completion without a successful Tool result."})
-			continue
+		if errors.Is(streamErr, genx.ErrInvalidToolArguments) && ctx.Err() == nil {
+			// A malformed proposal has no valid call/result pair. Feed the error
+			// back without inventing a ToolCall or sending the invalid payload.
+			// Never replay a round whose reply has already reached the user.
+			retry := chatModel.verifyToolResponse != nil && corrections < 2
+			if chatModel.recoverToolErrors {
+				retry = len(tools) != 0 && corrections == 0 && content.Len() == before
+			}
+			if retry {
+				corrections++
+				messages = append(messages, &schema.Message{Role: schema.System, Name: "tool_argument_feedback",
+					Content: `{"error":{"code":"invalid_arguments","message":"The previous Tool proposal contained invalid JSON and was not executed. Retry with one valid JSON object under the selected Tool schema. Preserve successful results. Do not repeat completed operations, guess missing values or claim success without a successful Tool result."}}`})
+				continue
+			}
 		}
 		if streamErr != nil {
 			return nil, streamErr

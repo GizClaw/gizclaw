@@ -103,6 +103,13 @@ func withPeerControlServer(t *testing.T, channelsPerSession int, run func(contex
 
 func withPeerControlServerTimeout(t *testing.T, channelsPerSession int, timeout time.Duration, run func(context.Context, *gizclaw.Server, *gizcli.Client, string, string), configure ...func(*Config)) {
 	t.Helper()
+	withPeerControlTransport(t, channelsPerSession, timeout, nil, run, configure...)
+}
+
+// withPeerControlTransport lets a fixture observe HTTP tool requests without
+// replacing the production executor, argument mapping or authorization.
+func withPeerControlTransport(t *testing.T, channelsPerSession int, timeout time.Duration, transport http.RoundTripper, run func(context.Context, *gizclaw.Server, *gizcli.Client, string, string), configure ...func(*Config)) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	cfg := validLayeredConfig(t.TempDir())
@@ -122,6 +129,9 @@ func withPeerControlServerTimeout(t *testing.T, channelsPerSession int, timeout 
 	srv, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if transport != nil {
+		srv.ToolHTTPExecutor.Transport = transport
 	}
 	httpServer := httptest.NewServer(srv)
 	srv.PublicEndpoint = strings.TrimPrefix(httpServer.URL, "http://")

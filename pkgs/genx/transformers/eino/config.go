@@ -38,7 +38,12 @@ type Config struct {
 	// ContinueFrom starts a fresh budget and call-ID set for each generation;
 	// an inherited ToolCall scope remains shared.
 	MaxToolCalls int
-	Limits       Limits
+	// RecoverToolErrors allows one correction of a malformed proposal
+	// before dispatch, even without a semantic verifier. The rejected arguments
+	// never enter the conversation or the ToolInvoker. At the call limit,
+	// the next model round receives results without tools for a final answer.
+	RecoverToolErrors bool
+	Limits            Limits
 	// Initiative controls the optional empty-input Graph turn.
 	Initiative InitiativePolicy
 	// ContinueFrom names a boolean root State field. When true after a

@@ -14,6 +14,7 @@ import (
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcapi"
 	rpcpb "github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcproto"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/device/mhs"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/peerresource"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/toolcatalog"
 	"github.com/GizClaw/gizclaw-go/pkgs/giznet"
 )
@@ -54,6 +55,19 @@ type runtimeDeviceSnapshot struct {
 	methodsRead      bool
 	proceduresRead   bool
 	legacyH106       bool
+}
+
+// SwitchWorkflows uses the same owner and availability rules as ResolveRunWorkspace.
+// Only Profile aliases may enter the model catalog, never Workspace names or IDs.
+func (s *runtimeDeviceSnapshot) SwitchWorkflows(ctx context.Context, workspaceID string) ([]string, error) {
+	if s.devices == nil {
+		return nil, peerresource.ErrDeviceServiceNotConfigured
+	}
+	reads, ok := s.devices.public.deviceReads(s.owner)
+	if !ok {
+		return nil, peerresource.ErrDeviceServiceNotConfigured
+	}
+	return reads.SwitchWorkflows(ctx, workspaceID)
 }
 
 func (s *runtimeDeviceSnapshot) Invoke(ctx context.Context, owner string, profile apitypes.RuntimeProfile, tool toolcatalog.Tool, args json.RawMessage) (json.RawMessage, error) {

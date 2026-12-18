@@ -1,0 +1,148 @@
+# User Story:
+# As a listener using voice controls on an H106 device,
+# I want to select installed programs, search the web and find an album,
+# So that unavailable programs and malformed arguments never cause unintended device actions.
+version: gizclaw.test/v1alpha1
+name: h106.voice-tools.recovery
+timeout: 2m
+clients:
+  device: {identity: ephemeral, connection: webrtc, access_point: '${endpoint}'}
+variables:
+  endpoint: {direction: input, type: string, env: GIZCLAW_TEST_ENDPOINT}
+  registration_token: {direction: input, type: string, env: GIZCLAW_TEST_REGISTRATION_TOKEN, secret: true}
+  chat: {direction: input, type: string, generate: token}
+  story: {direction: input, type: string, generate: token}
+  missing_audio: {direction: output, type: audio, media_type: audio/ogg, codec: opus, max_bytes: 8388608}
+  web_audio: {direction: output, type: audio, media_type: audio/ogg, codec: opus, max_bytes: 8388608}
+  album_audio: {direction: output, type: audio, media_type: audio/ogg, codec: opus, max_bytes: 8388608}
+  budget_audio: {direction: output, type: audio, media_type: audio/ogg, codec: opus, max_bytes: 8388608}
+  available_audio: {direction: output, type: audio, media_type: audio/ogg, codec: opus, max_bytes: 8388608}
+steps:
+  - id: register
+    client: device
+    rpc: {method: server.register, request: {token: '${registration_token}'}}
+  - id: install_switch
+    client: device
+    client_rpc: {method: client.tool.v0.invoke, tool: run.workspace.set, response: {run_workspace: true}, expect_calls: 0}
+  - id: create_chat
+    client: device
+    rpc:
+      method: server.workspace.create
+      request:
+        name: '${chat}'
+        workflow_name: chat
+        parameters:
+          eino_workspace_parameters: {agent_type: EINO_WORKSPACE_PARAMETERS_AGENT_TYPE_EINO, input: WORKSPACE_INPUT_MODE_PUSH_TO_TALK}
+  - id: select_chat
+    client: device
+    rpc: {method: server.run.workspace.set, request: {workspace_name: '${chat}'}}
+  - id: activate_chat
+    client: device
+    rpc: {method: server.run.workspace.reload, request: {}}
+  - id: speak_missing
+    client: device
+    speech:
+      method: server.speech.synthesize
+      request: {voice_name: speech, text: 切换到故事。, accepted_content_types: [audio/ogg]}
+    save_as: missing_audio
+  - id: missing
+    client: device
+    timeout: 25s
+    peer_stream: {mode: push-to-talk, input: '${missing_audio}', pacing: 20ms, require_text: true, require_audio: true}
+    expect:
+      /transcript: {equals: 切换到故事。}
+      /reply: {equals: 还没有可用的故事程序。}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /audio_bytes: {minimum: 1}
+  - id: no_switch
+    client: device
+    client_rpc: {method: client.tool.v0.invoke, tool: run.workspace.set, observe_only: true}
+    expect: {/calls: {equals: 0}}
+  - id: speak_web
+    client: device
+    speech:
+      method: server.speech.synthesize
+      request: {voice_name: speech, text: 帮我查一下上海天气。, accepted_content_types: [audio/ogg]}
+    save_as: web_audio
+  - id: web
+    client: device
+    timeout: 25s
+    peer_stream: {mode: push-to-talk, input: '${web_audio}', pacing: 20ms, require_text: true, require_audio: true}
+    expect:
+      /transcript: {equals: 帮我查一下上海天气。}
+      /reply: {equals: 上海今天晴。}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /audio_bytes: {minimum: 1}
+  - id: speak_album
+    client: device
+    speech:
+      method: server.speech.synthesize
+      request: {voice_name: speech, text: 帮我找动物律动。, accepted_content_types: [audio/ogg]}
+    save_as: album_audio
+  - id: album
+    client: device
+    timeout: 25s
+    peer_stream: {mode: push-to-talk, input: '${album_audio}', pacing: 20ms, require_text: true, require_audio: true}
+    expect:
+      /transcript: {equals: 帮我找动物律动。}
+      /reply: {equals: 找到了动物律动。}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /audio_bytes: {minimum: 1}
+  - id: speak_budget
+    client: device
+    speech:
+      method: server.speech.synthesize
+      request: {voice_name: speech, text: 再帮我查一个专辑。, accepted_content_types: [audio/ogg]}
+    save_as: budget_audio
+  - id: budget
+    client: device
+    timeout: 25s
+    peer_stream: {mode: push-to-talk, input: '${budget_audio}', pacing: 20ms, require_text: true, require_audio: true}
+    expect:
+      /transcript: {equals: 再帮我查一个专辑。}
+      /reply: {equals: 这次没查到专辑。}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /audio_bytes: {minimum: 1}
+  - id: create_story
+    client: device
+    rpc:
+      method: server.workspace.create
+      request:
+        name: '${story}'
+        workflow_name: story
+        parameters:
+          eino_workspace_parameters: {agent_type: EINO_WORKSPACE_PARAMETERS_AGENT_TYPE_EINO, input: WORKSPACE_INPUT_MODE_PUSH_TO_TALK}
+  - id: speak_available
+    client: device
+    speech:
+      method: server.speech.synthesize
+      request: {voice_name: speech, text: 切换到故事。, accepted_content_types: [audio/ogg]}
+    save_as: available_audio
+  - id: available
+    client: device
+    timeout: 25s
+    peer_stream: {mode: push-to-talk, input: '${available_audio}', pacing: 20ms, require_text: true, require_audio: true}
+    expect:
+      /transcript: {equals: 切换到故事。}
+      /reply: {equals: 已选择故事。}
+      /text_eos: {equals: true}
+      /audio_eos: {equals: true}
+      /audio_bytes: {minimum: 1}
+  - id: selected_owned_story_once
+    client: device
+    client_rpc: {method: client.tool.v0.invoke, tool: run.workspace.set, observe_only: true}
+    expect:
+      /calls: {equals: 1}
+      /requests/0/args/workspace_name: {equals: '${story}'}
+      /requests/0/args/kickoff: {equals: false}
+finally:
+  - id: stop
+    client: device
+    rpc: {method: server.run.stop, request: {}}
+  - id: retire
+    client: device
+    rpc: {method: server.peer.delete, request: {}}

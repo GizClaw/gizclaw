@@ -28,6 +28,7 @@ type toolCredentialResolver interface {
 // Peer's RuntimeProfile on every call and keeps resource storage and transport
 // details out of workflow Transformers.
 type ToolkitInvoker struct {
+	workspaceID string
 	Catalog     *toolcatalog.Catalog
 	Owner       func(context.Context) (string, error)
 	Scope       func(context.Context, string) (apitypes.RuntimeProfile, []string, error)
@@ -58,7 +59,7 @@ func (i *ToolkitInvoker) ResolveCatalog(ctx context.Context) ([]toolcatalog.Tool
 		if err != nil {
 			return nil, err
 		}
-		tools, err = i.Catalog.Resolve(ctx, owner, profile, &names)
+		tools, err = i.Catalog.ResolveForModel(ctx, owner, profile, names, i.workspaceID)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +140,7 @@ func (i *ToolkitInvoker) InvokeTool(ctx context.Context, name string, args json.
 	}
 	// Resolve only the requested binding immediately before execution. Unrelated
 	// devices do not gain traffic or affect this operation's authorization.
-	tools, err := i.Catalog.Resolve(ctx, owner, profile, &selected)
+	tools, err := i.Catalog.ResolveForModel(ctx, owner, profile, selected, i.workspaceID)
 	if err != nil {
 		return recoverableToolError("unavailable", "tool authorization is unavailable"), nil
 	}
@@ -152,7 +153,8 @@ func (i *ToolkitInvoker) InvokeTool(ctx context.Context, name string, args json.
 			slog.WarnContext(ctx, "agenthost: Tool unavailable", "tool_alias", tool.Alias, "reason", tool.Reason)
 			return recoverableToolError("unavailable", "tool is unavailable"), nil
 		}
-		if err := toolcatalog.ValidateArguments(tool, args); err != nil {
+		args, err = tool.ModelArguments(args)
+		if err != nil {
 			slog.WarnContext(ctx, "agenthost: Tool arguments rejected", "tool_alias", tool.Alias, "reason", "invalid_arguments")
 			return recoverableToolError("invalid_arguments", "tool arguments do not match its schema. Optional fields must be omitted when not requested; null is an explicit value, not omission. Do not guess a replacement value or target"), nil
 		}

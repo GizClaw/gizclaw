@@ -310,4 +310,10 @@ the latter preserves the minimum speech duration. Push-to-Talk keeps the ASR
 Builder defaults. The model still starts only after definite ASR text EOS;
 interim transcripts do not trigger a dialogue turn.
 
-With final-reply verification enabled, malformed model Tool JSON can request regeneration before dispatch. Syntax and reply corrections share the same two-correction budget. Invalid proposals enter neither invocation nor wire history; parameters are not patched and no result is fabricated. Persistent errors or disabled verification still fail closed.
+When final-reply verification is enabled, syntax and reply corrections share two attempts.
+`Config.RecoverToolErrors` permits one syntax correction even without a verifier when
+tools were offered and the round emitted no reply. The model receives an
+`invalid_arguments` error through `tool_argument_feedback`. The invalid proposal
+stays out of tool history and never executes. A second syntax failure ends the round.
+At the call limit, the model can summarize confirmed results without tools.
+The invoker still rejects calls beyond its budget.

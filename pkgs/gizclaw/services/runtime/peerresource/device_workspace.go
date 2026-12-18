@@ -140,6 +140,43 @@ func deviceWorkspaceProjection(item apitypes.Workspace, profile *apitypes.Runtim
 
 var _ deviceWorkspaceService = (*workspace.Server)(nil)
 
+// SwitchWorkflows returns only the aliases that would switch this caller to
+// a different Workspace. Multiple owned Workspaces may share a Workflow.
+func (r DeviceReads) SwitchWorkflows(ctx context.Context, currentID string) ([]string, error) {
+	items, err := r.DeviceWorkspaces(ctx, DeviceWorkspaceFilter{})
+	if err != nil {
+		return nil, err
+	}
+	return switchAliases(items, currentID), nil
+}
+
+func switchAliases(items []peerhttp.DeviceWorkspace, currentID string) []string {
+	best := make(map[string]*peerhttp.DeviceWorkspace)
+	for i := range items {
+		item := &items[i]
+		if item.WorkflowName == nil {
+			continue
+		}
+		alias := *item.WorkflowName
+		if preferredSwitchTarget(item, best[alias]) {
+			best[alias] = item
+		}
+	}
+	var targets []string
+	for alias, item := range best {
+		if item.Id != currentID {
+			targets = append(targets, alias)
+		}
+	}
+	return targets
+}
+
+// Use the same selection order for model discovery and the eventual RPC.
+func preferredSwitchTarget(item, best *peerhttp.DeviceWorkspace) bool {
+	return item.Available && !item.System && (best == nil || item.LastActiveAt.After(best.LastActiveAt) ||
+		(item.LastActiveAt.Equal(best.LastActiveAt) && item.Name < best.Name))
+}
+
 // ResolveRunWorkspace resolves a control-app Workspace switch target to the
 // one Workspace name the device reloads, because
 // server.run.workspace.reload-with-options takes a name only. Exactly one of
@@ -168,11 +205,7 @@ func (r DeviceReads) ResolveRunWorkspace(ctx context.Context, name, workflowName
 		item := &items[i]
 		// A system Workspace, such as a Friend Group SFU room, is the Server's
 		// and never a switch target, even when it resolves as available.
-		if item.System || !item.Available || (name != "" && item.Name != name) {
-			continue
-		}
-		if best == nil || item.LastActiveAt.After(best.LastActiveAt) ||
-			(item.LastActiveAt.Equal(best.LastActiveAt) && item.Name < best.Name) {
+		if (name == "" || item.Name == name) && preferredSwitchTarget(item, best) {
 			best = item
 		}
 	}
