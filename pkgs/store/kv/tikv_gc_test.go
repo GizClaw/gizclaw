@@ -195,11 +195,36 @@ func TestAdvanceGCSafePointValidatesOptions(t *testing.T) {
 	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{LeaseDuration: -time.Second}); err == nil {
 		t.Fatal("accepted negative lease duration")
 	}
-	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{PropagationWait: -time.Second}); err == nil {
-		t.Fatal("accepted negative propagation wait")
+	for _, badWait := range []time.Duration{-time.Second, time.Nanosecond, MinTiKVGCPropagationWait - time.Millisecond} {
+		if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{PropagationWait: badWait}); err == nil {
+			t.Fatalf("accepted propagation wait %s below minimum %s", badWait, MinTiKVGCPropagationWait)
+		}
 	}
 	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{}); err == nil {
 		t.Fatal("accepted physical timestamp behind lifetime")
+	}
+
+	nowMillis := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).UnixMilli()
+	var gotWait time.Duration
+	boundaryOps := tiKVGCOps{
+		getPhysicalMillis: func(context.Context) (int64, error) { return nowMillis, nil },
+		acquireLease:      func(context.Context, int64, time.Duration, string) (bool, error) { return true, nil },
+		advanceTxnSafePoint: func(_ context.Context, target uint64) (txnSafePointResult, error) {
+			return txnSafePointResult{safePoint: target}, nil
+		},
+		waitPropagation: func(_ context.Context, d time.Duration) error {
+			gotWait = d
+			return nil
+		},
+		resolveLocks:      func(context.Context, uint64) (int, error) { return 0, nil },
+		verifyNoLocks:     func(context.Context, uint64) error { return nil },
+		updateGCSafePoint: func(_ context.Context, sp uint64) (uint64, error) { return sp, nil },
+	}
+	if _, err := advanceGCSafePoint(t.Context(), boundaryOps, TiKVGCOptions{PropagationWait: MinTiKVGCPropagationWait}); err != nil {
+		t.Fatalf("rejected exact minimum propagation wait %s: %v", MinTiKVGCPropagationWait, err)
+	}
+	if gotWait != MinTiKVGCPropagationWait {
+		t.Fatalf("gotWait=%s want=%s", gotWait, MinTiKVGCPropagationWait)
 	}
 }
 

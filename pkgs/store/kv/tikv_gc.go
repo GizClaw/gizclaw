@@ -35,6 +35,9 @@ const (
 	// their cached transaction safe point (tikv.GcStateCacheInterval) before
 	// locks are resolved and physical GC advances.
 	DefaultTiKVGCPropagationWait = tikv.GcStateCacheInterval
+	// MinTiKVGCPropagationWait prevents resolving locks or advancing physical GC
+	// before client-go's cached safe point can refresh or expire.
+	MinTiKVGCPropagationWait = tikv.GcStateCacheInterval
 
 	tiKVGCWorkerServiceID = "gc_worker"
 )
@@ -198,8 +201,8 @@ func advanceGCSafePoint(ctx context.Context, ops tiKVGCOps, opts TiKVGCOptions) 
 	if propagationWait == 0 {
 		propagationWait = DefaultTiKVGCPropagationWait
 	}
-	if propagationWait < 0 {
-		return TiKVGCResult{}, fmt.Errorf("kv: tikv gc propagation wait %s cannot be negative", propagationWait)
+	if propagationWait < MinTiKVGCPropagationWait {
+		return TiKVGCResult{}, fmt.Errorf("kv: tikv gc propagation wait %s must be at least %s", propagationWait, MinTiKVGCPropagationWait)
 	}
 	owner := strings.TrimSpace(opts.Owner)
 	if owner == "" {
