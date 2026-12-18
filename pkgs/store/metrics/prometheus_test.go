@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestBackendConfigsHaveNoSerializationTags(t *testing.T) {
@@ -169,4 +171,122 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return f(request)
+}
+
+func TestPrometheusRemoteWriteNon2xxErrorBody(t *testing.T) {
+	t.Parallel()
+	exact := strings.Repeat("a", maxRemoteWriteErrorBytes)
+	oversizedASCII := strings.Repeat("a", maxRemoteWriteErrorBytes+25)
+	oversizedUTF8 := strings.Repeat("中", 200)
+	spaceBeforeCutoff := strings.Repeat("a", maxRemoteWriteErrorBytes-4) + " bcde"
+
+	tests := []struct {
+		name   string
+		status int
+		body   []byte
+		want   string
+	}{
+		{
+			name:   "400 with detail",
+			status: http.StatusBadRequest,
+			body:   []byte("out of order sample"),
+			want:   "metrics: remote write status 400: out of order sample",
+		},
+		{
+			name:   "500 with detail",
+			status: http.StatusInternalServerError,
+			body:   []byte("storage unavailable"),
+			want:   "metrics: remote write status 500: storage unavailable",
+		},
+		{
+			name:   "empty body",
+			status: http.StatusBadRequest,
+			body:   nil,
+			want:   "metrics: remote write status 400",
+		},
+		{
+			name:   "whitespace and control only",
+			status: http.StatusBadRequest,
+			body:   []byte(" \r\n\t\x00\x1b "),
+			want:   "metrics: remote write status 400",
+		},
+		{
+			name:   "sanitizes newlines control chars and invalid utf8",
+			status: http.StatusBadRequest,
+			body:   []byte("  line1\r\n\tline2\x00line3\x1b[31m \xff  "),
+			want:   "metrics: remote write status 400: line1 line2 line3 [31m \ufffd",
+		},
+		{
+			name:   "exact limit with trailing whitespace not truncated",
+			status: http.StatusBadRequest,
+			body:   []byte(exact + "   \n"),
+			want:   "metrics: remote write status 400: " + exact,
+		},
+		{
+			name:   "oversized ascii truncated with ellipsis",
+			status: http.StatusBadRequest,
+			body:   []byte(oversizedASCII),
+			want:   "metrics: remote write status 400: " + strings.Repeat("a", maxRemoteWriteErrorBytes-3) + "...",
+		},
+		{
+			name:   "oversized multibyte utf8 truncated on rune boundary",
+			status: http.StatusBadRequest,
+			body:   []byte(oversizedUTF8),
+			want:   "metrics: remote write status 400: " + strings.Repeat("中", 169) + "...",
+		},
+		{
+			name:   "truncation trims trailing space before ellipsis",
+			status: http.StatusBadRequest,
+			body:   []byte(spaceBeforeCutoff),
+			want:   "metrics: remote write status 400: " + strings.Repeat("a", maxRemoteWriteErrorBytes-4) + "...",
+		},
+		{
+			name:   "401 omits response body",
+			status: http.StatusUnauthorized,
+			body:   []byte("bearer-secret"),
+			want:   "metrics: remote write status 401",
+		},
+		{
+			name:   "403 omits response body",
+			status: http.StatusForbidden,
+			body:   []byte("bearer-secret"),
+			want:   "metrics: remote write status 403",
+		},
+		{
+			name:   "407 omits response body",
+			status: http.StatusProxyAuthRequired,
+			body:   []byte("proxy-secret"),
+			want:   "metrics: remote write status 407",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(tc.body)
+			}))
+			t.Cleanup(server.Close)
+			store, err := NewPrometheusStore(PrometheusConfig{RemoteWriteURL: server.URL, QueryURL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			err = store.Append(t.Context(), []Sample{{Name: "requests", Timestamp: time.Unix(1, 0).UTC(), Value: 1}})
+			if err == nil {
+				t.Fatal("Append() error = nil, want non-2xx error")
+			}
+			got := err.Error()
+			if got != tc.want {
+				t.Fatalf("Append() error = %q, want %q", got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("Append() error is not valid UTF-8: %q", got)
+			}
+			if strings.ContainsFunc(got, unicode.IsControl) {
+				t.Fatalf("Append() error contains control characters: %q", got)
+			}
+		})
+	}
 }

@@ -99,7 +99,10 @@ type Agent struct {
 	sessions map[string]*session
 }
 
-var _ agenthost.Agent = (*Agent)(nil)
+var (
+	_ agenthost.Agent                 = (*Agent)(nil)
+	_ agenthost.ExpectedTerminalError = expectedTerminalError("")
+)
 
 // Transform attaches the Peer identified by the context to the Room. The
 // returned stream carries the floor holder's raw Opus packets as passthrough

@@ -19,6 +19,7 @@ import (
 	"github.com/GizClaw/gizclaw-go/pkgs/genx"
 	eventpb "github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/eventproto"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcapi"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/ai/workflow/agents/sfu"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/agenthost"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/peerquota"
 	"google.golang.org/protobuf/proto"
@@ -1654,5 +1655,63 @@ func TestPeerAgentOutputQuotaFailureEndsActiveAudioWithSafeDetails(t *testing.T)
 				t.Fatalf("audio EOS=%+v", eos)
 			}
 		})
+	}
+}
+
+func TestPeerStreamEventToChunkMarksWireCancellationAsExpectedTerminal(t *testing.T) {
+	tests := []struct {
+		name         string
+		code         string
+		message      string
+		wantExpected bool
+		wantMessage  string
+	}{
+		{name: "coded CANCELED", code: "CANCELED", message: "canceled", wantExpected: true, wantMessage: "canceled"},
+		{name: "coded STREAM_CANCELED without message", code: "STREAM_CANCELED", wantExpected: true, wantMessage: "STREAM_CANCELED"},
+		{name: "uncoded canceled", message: "canceled", wantExpected: true, wantMessage: "canceled"},
+		{name: "uncoded cancelled", message: "cancelled", wantExpected: true, wantMessage: "cancelled"},
+		{name: "uncoded context canceled", message: context.Canceled.Error(), wantExpected: true, wantMessage: context.Canceled.Error()},
+		{name: "non-cancel code with canceled text", code: "PROVIDER_ERROR", message: "canceled", wantExpected: false, wantMessage: "canceled"},
+		{name: "other code", code: "MIME_CHANGED", message: "mime changed", wantExpected: false, wantMessage: "mime changed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			chunk, err := peerStreamEventToChunk(&eventpb.PeerEvent{
+				Version: eventpb.Version,
+				Type:    eventpb.PeerEventType_PEER_EVENT_TYPE_EOS,
+				Payload: &eventpb.PeerEvent_Eos{Eos: &eventpb.StreamEnd{
+					StreamId: "turn-1",
+					Error:    &eventpb.EventError{Code: tc.code, Message: tc.message},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("peerStreamEventToChunk() error = %v", err)
+			}
+			wrapped := fmt.Errorf("eino: input text Stream failed: %w", genx.StreamError(chunk.Ctrl))
+			if got := genx.StreamError(chunk.Ctrl).Error(); got != tc.wantMessage {
+				t.Fatalf("StreamError() = %q, want %q", got, tc.wantMessage)
+			}
+			if errors.Is(wrapped, context.Canceled) {
+				t.Fatalf("wire EOS unexpectedly matched context.Canceled: %v", wrapped)
+			}
+			expected, ok := errors.AsType[agenthost.ExpectedTerminalError](wrapped)
+			if got := ok && expected.ExpectedTerminal(); got != tc.wantExpected {
+				t.Fatalf("ExpectedTerminal = %v, want %v", got, tc.wantExpected)
+			}
+		})
+	}
+}
+
+func TestSFURevokedImplementsExpectedTerminalError(t *testing.T) {
+	if sfu.ErrRevoked.Error() != "sfu: workspace access revoked" {
+		t.Fatalf("ErrRevoked = %q", sfu.ErrRevoked.Error())
+	}
+	wrapped := fmt.Errorf("consumer: %w", sfu.ErrRevoked)
+	if !errors.Is(wrapped, sfu.ErrRevoked) {
+		t.Fatal("wrapped ErrRevoked did not match errors.Is")
+	}
+	expected, ok := errors.AsType[agenthost.ExpectedTerminalError](wrapped)
+	if !ok || !expected.ExpectedTerminal() {
+		t.Fatalf("ErrRevoked did not report ExpectedTerminal: ok=%v", ok)
 	}
 }

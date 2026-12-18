@@ -2310,3 +2310,136 @@ func TestRuntimeStatusUsesSafeTypedErrorDetails(t *testing.T) {
 		t.Fatalf("fatal status = %+v", service.status)
 	}
 }
+
+type testExpectedTerminalError struct {
+	msg      string
+	expected bool
+}
+
+func (e testExpectedTerminalError) Error() string          { return e.msg }
+func (e testExpectedTerminalError) ExpectedTerminal() bool { return e.expected }
+
+type testSlogCapture struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (c *testSlogCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (c *testSlogCapture) WithAttrs([]slog.Attr) slog.Handler       { return c }
+func (c *testSlogCapture) WithGroup(string) slog.Handler            { return c }
+func (c *testSlogCapture) Handle(_ context.Context, record slog.Record) error {
+	c.mu.Lock()
+	c.records = append(c.records, record.Clone())
+	c.mu.Unlock()
+	return nil
+}
+
+func TestServiceConsumerErrorLogLevelPreservesFailureSemantics(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		wantLevel slog.Level
+	}{
+		{
+			name:      "context canceled",
+			err:       context.Canceled,
+			wantLevel: slog.LevelWarn,
+		},
+		{
+			name:      "wrapped context canceled",
+			err:       fmt.Errorf("eino: input text Stream failed: %w", context.Canceled),
+			wantLevel: slog.LevelWarn,
+		},
+		{
+			name:      "expected terminal error",
+			err:       testExpectedTerminalError{msg: "sfu: workspace access revoked", expected: true},
+			wantLevel: slog.LevelWarn,
+		},
+		{
+			name:      "wrapped expected terminal error",
+			err:       fmt.Errorf("eino: input text Stream failed: %w", testExpectedTerminalError{msg: "canceled", expected: true}),
+			wantLevel: slog.LevelWarn,
+		},
+		{
+			name:      "expected terminal error returning false",
+			err:       testExpectedTerminalError{msg: "unexpected", expected: false},
+			wantLevel: slog.LevelError,
+		},
+		{
+			name:      "public error joined with context canceled",
+			err:       errors.Join(context.Canceled, &safeRuntimeError{}),
+			wantLevel: slog.LevelError,
+		},
+		{
+			name:      "unexpected error",
+			err:       errors.New("consumer failed"),
+			wantLevel: slog.LevelError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			publicKey := testPublicKey(t)
+			store := peerruntest.New(t)
+			if _, err := store.SetRunAgent(ctx, publicKey, apitypes.AgentSelection{WorkspaceName: "demo"}); err != nil {
+				t.Fatalf("SetRunAgent() error = %v", err)
+			}
+			capture := &testSlogCapture{}
+			terminalCh := make(chan error, 1)
+			hookCh := make(chan error, 1)
+			svc := testService(t, publicKey, store, &fakeHost{output: &sliceStream{doneErr: genx.ErrDone}})
+			svc.Logger = slog.New(capture)
+			svc.Consumer = &runtimeTerminalConsumer{
+				consume: func(context.Context, genx.Stream) error {
+					return tc.err
+				},
+				terminal: terminalCh,
+			}
+			svc.OnConsumerError = func(_ context.Context, _ string, err error) {
+				hookCh <- err
+			}
+			if _, err := svc.Reload(ctx); err != nil {
+				t.Fatalf("Reload() error = %v", err)
+			}
+			select {
+			case got := <-terminalCh:
+				if !errors.Is(got, tc.err) {
+					t.Fatalf("ObserveAgentRuntimeTerminal() = %v, want %v", got, tc.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ObserveAgentRuntimeTerminal() not called")
+			}
+			select {
+			case got := <-hookCh:
+				if !errors.Is(got, tc.err) {
+					t.Fatalf("OnConsumerError() = %v, want %v", got, tc.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("OnConsumerError() not called")
+			}
+			status, err := svc.Status(ctx)
+			if err != nil {
+				t.Fatalf("Status() error = %v", err)
+			}
+			if status.State != apitypes.PeerRunStatusStateError {
+				t.Fatalf("Status().State = %v, want error", status.State)
+			}
+			capture.mu.Lock()
+			records := append([]slog.Record(nil), capture.records...)
+			capture.mu.Unlock()
+			var matched []slog.Record
+			for _, rec := range records {
+				if rec.Message == "agenthost: output consumer failed" {
+					matched = append(matched, rec)
+				}
+			}
+			if len(matched) != 1 {
+				t.Fatalf("consumer failure log count = %d, want 1", len(matched))
+			}
+			if matched[0].Level != tc.wantLevel {
+				t.Fatalf("consumer failure log level = %v, want %v", matched[0].Level, tc.wantLevel)
+			}
+		})
+	}
+}

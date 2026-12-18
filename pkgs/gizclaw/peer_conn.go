@@ -1609,10 +1609,23 @@ func (h *PeerConn) streamMixedAudioLoop() {
 	for !h.isClosed() && !h.isRetiring() {
 		wrote, err := h.streamMixedAudio(hasWrittenBefore)
 		hasWrittenBefore = hasWrittenBefore || wrote
-		if err != nil {
-			slog.ErrorContext(h.logContext(), "gizclaw: mixed audio stream failed; retrying", "error", err)
+		if err == nil {
+			continue
 		}
+		if h.isExpectedMixedAudioClose(err) {
+			slog.DebugContext(h.logContext(), "gizclaw: mixed audio stream ended", "error", err)
+			return
+		}
+		slog.ErrorContext(h.logContext(), "gizclaw: mixed audio stream failed; retrying", "error", err)
 	}
+}
+
+func (h *PeerConn) isExpectedMixedAudioClose(err error) bool {
+	return h.isClosed() ||
+		h.isRetiring() ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, context.Canceled) ||
+		isPeerServiceClosed(err)
 }
 
 // newPeerConnOpusEncoder creates the downlink encoder with the complexity the
