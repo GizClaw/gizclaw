@@ -580,8 +580,10 @@ async def _lifespan(_: FastAPI):
         # can race CREATE TABLE and PostgreSQL's collection type registration.
         if _memory.config.vector_store.provider == "pgvector":
             _memory.vector_store._ensure_collection()
+            direct.prepare_pgvector(_memory)
         yield
     finally:
+        direct.close()
         for client in (_memory.llm.client, _memory.embedding_model.client):
             client.close()
         pool = getattr(_memory.vector_store, "connection_pool", None)

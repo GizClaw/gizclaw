@@ -31,7 +31,11 @@ class PGVectorRegressionTest(unittest.TestCase):
     def test_cold_collection_is_ready_before_parallel_search(self):
         client = mock.Mock()
         client.with_options.return_value = client
-        memory = SimpleNamespace(config=SimpleNamespace(vector_store=SimpleNamespace(provider="pgvector")),
+        vs_cfg = SimpleNamespace(
+            collection_name=self.store.collection_name,
+            connection_string=os.environ["MEM0_POSTGRES_DSN"],
+        )
+        memory = SimpleNamespace(config=SimpleNamespace(vector_store=SimpleNamespace(provider="pgvector", config=vs_cfg)),
                                  llm=SimpleNamespace(client=client), embedding_model=SimpleNamespace(client=client),
                                  vector_store=self.store, close=mock.Mock())
 
@@ -40,6 +44,15 @@ class PGVectorRegressionTest(unittest.TestCase):
                     mock.patch.object(self.store.connection_pool, "close"):
                 async with mem0_server._lifespan(mem0_server.app):
                     self.assertTrue(self.store._collection_ensured)
+                    with self.store.connection_pool.connection() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT indexname FROM pg_indexes WHERE tablename IN (%s, 'gizclaw_direct_observations')",
+                            (self.store.collection_name,),
+                        )
+                        indexes = {row[0] for row in cur.fetchall()}
+                    self.assertIn(mem0_server.direct._index_name(self.store.collection_name, "user_id_idx"), indexes)
+                    self.assertIn("gizclaw_direct_observations_col_user_idx", indexes)
+                    self.assertIn("gizclaw_direct_observations_routing_gin_idx", indexes)
                     with ThreadPoolExecutor(max_workers=5) as pool:
                         results = list(pool.map(lambda _: self.store.search(query="cold read", vectors=[1.0, 0.0]), range(5)))
                     self.assertEqual(results, [[]] * 5)
