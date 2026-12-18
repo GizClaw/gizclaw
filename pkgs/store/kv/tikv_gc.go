@@ -204,6 +204,9 @@ func advanceGCSafePoint(ctx context.Context, ops tiKVGCOps, opts TiKVGCOptions) 
 	if propagationWait < MinTiKVGCPropagationWait {
 		return TiKVGCResult{}, fmt.Errorf("kv: tikv gc propagation wait %s must be at least %s", propagationWait, MinTiKVGCPropagationWait)
 	}
+	if leaseDuration <= propagationWait {
+		return TiKVGCResult{}, fmt.Errorf("kv: tikv gc lease duration %s must exceed propagation wait %s", leaseDuration, propagationWait)
+	}
 	owner := strings.TrimSpace(opts.Owner)
 	if owner == "" {
 		owner = randomGCLeaseOwner()

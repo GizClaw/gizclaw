@@ -192,8 +192,10 @@ func TestAdvanceGCSafePointValidatesOptions(t *testing.T) {
 	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{Lifetime: time.Minute}); err == nil {
 		t.Fatal("accepted too-short lifetime")
 	}
-	if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{LeaseDuration: -time.Second}); err == nil {
-		t.Fatal("accepted negative lease duration")
+	for _, badLease := range []time.Duration{-time.Second, time.Minute, MinTiKVGCPropagationWait} {
+		if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{LeaseDuration: badLease}); err == nil {
+			t.Fatalf("accepted lease duration %s not exceeding propagation wait %s", badLease, MinTiKVGCPropagationWait)
+		}
 	}
 	for _, badWait := range []time.Duration{-time.Second, time.Nanosecond, MinTiKVGCPropagationWait - time.Millisecond} {
 		if _, err := advanceGCSafePoint(t.Context(), ops, TiKVGCOptions{PropagationWait: badWait}); err == nil {
@@ -436,7 +438,7 @@ func TestAdvanceGCSafePointCancelsDuringPropagationWaitAndReleasesLease(t *testi
 		},
 	}
 
-	_, err := advanceGCSafePoint(ctx, ops, TiKVGCOptions{Owner: "node-cancel", PropagationWait: time.Hour})
+	_, err := advanceGCSafePoint(ctx, ops, TiKVGCOptions{Owner: "node-cancel", LeaseDuration: 2 * time.Hour, PropagationWait: time.Hour})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err=%v want context.Canceled", err)
 	}
