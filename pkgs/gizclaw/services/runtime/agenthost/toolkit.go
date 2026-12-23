@@ -155,8 +155,7 @@ func (i *ToolkitInvoker) InvokeTool(ctx context.Context, name string, args json.
 		}
 		args, err = tool.ModelArguments(args)
 		if err != nil {
-			slog.WarnContext(ctx, "agenthost: Tool arguments rejected", "tool_alias", tool.Alias, "reason", "invalid_arguments")
-			return recoverableToolError("invalid_arguments", "tool arguments do not match its schema. Optional fields must be omitted when not requested; null is an explicit value, not omission. Do not guess a replacement value or target"), nil
+			return catalogArgumentFeedback(ctx, tool, err), nil
 		}
 		if rejected := i.verifyTool(ctx, tool, args); rejected != nil {
 			return rejected, nil

@@ -370,3 +370,144 @@ func TestInvalidToolArgumentsDoNotReplayPublishedText(t *testing.T) {
 		t.Fatalf("attempts=%d text=%q", chat.attempts, text)
 	}
 }
+
+func TestRecoverToolErrorsHandlesUnsolicitedToolCallAfterLimit(t *testing.T) {
+	chat := &scriptedChatModel{rounds: [][]*schema.Message{
+		{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-1", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"first"}`}}}}},
+		// Tools are withheld on round 2 because MaxToolCalls=1 is already exhausted,
+		// yet the model still emits an unsolicited ToolCall before answering in text.
+		{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-2", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"extra"}`}}}}},
+		{schema.AssistantMessage("recovered final answer", nil)},
+	}}
+	var calls atomic.Int32
+	config := chatConfig(&componentMapResolver{chat: chat})
+	config.MaxToolCalls = 1
+	config.RecoverToolErrors = true
+	config.ToolInvoker = einoTestToolInvoker(func(string) (any, error) {
+		calls.Add(1)
+		return map[string]bool{"ok": true}, nil
+	})
+	transformer, err := New(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transformer.Close()
+	output, err := transformer.Transform(t.Context(), textInput("requested"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := drain(t, output)
+	if text := joinedText(chunks); text != "recovered final answer" || calls.Load() != 1 || len(chat.inputs) != 3 {
+		t.Fatalf("text=%q calls=%d rounds=%d", text, calls.Load(), len(chat.inputs))
+	}
+	lastTool := chat.inputs[2][len(chat.inputs[2])-2]
+	if lastTool.Role != schema.Tool || lastTool.ToolCallID != "call-2" || !strings.Contains(lastTool.Content, "tool_limit_reached") {
+		t.Fatalf("unexpected recovery tool message: %#v", lastTool)
+	}
+}
+
+func TestRecoverToolErrorsHandlesParallelOverflowAndBoundsRetries(t *testing.T) {
+	t.Run("parallel batch overflow", func(t *testing.T) {
+		chat := &scriptedChatModel{rounds: [][]*schema.Message{
+			{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{
+				{ID: "call-1", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"ok"}`}},
+				{ID: "call-2", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"overflow"}`}},
+			}}},
+			{schema.AssistantMessage("summarized after parallel overflow", nil)},
+		}}
+		var calls atomic.Int32
+		config := chatConfig(&componentMapResolver{chat: chat})
+		config.MaxToolCalls = 1
+		config.RecoverToolErrors = true
+		config.ToolInvoker = einoTestToolInvoker(func(string) (any, error) {
+			calls.Add(1)
+			return map[string]bool{"ok": true}, nil
+		})
+		transformer, err := New(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer transformer.Close()
+		output, err := transformer.Transform(t.Context(), textInput("requested"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := joinedText(drain(t, output)); text != "summarized after parallel overflow" || calls.Load() != 1 {
+			t.Fatalf("text=%q calls=%d", text, calls.Load())
+		}
+		lastTool := chat.inputs[1][len(chat.inputs[1])-2]
+		if lastTool.Role != schema.Tool || lastTool.ToolCallID != "call-2" || !strings.Contains(lastTool.Content, "tool_limit_reached") {
+			t.Fatalf("overflow tool message = %#v", lastTool)
+		}
+	})
+
+	t.Run("bounded exhausted retries still terminate", func(t *testing.T) {
+		chat := &scriptedChatModel{rounds: [][]*schema.Message{
+			{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-1", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"1"}`}}}}},
+			{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-2", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"2"}`}}}}},
+			{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-3", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"3"}`}}}}},
+			{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-4", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"4"}`}}}}},
+		}}
+		var calls atomic.Int32
+		config := chatConfig(&componentMapResolver{chat: chat})
+		config.MaxToolCalls = 1
+		config.RecoverToolErrors = true
+		config.ToolInvoker = einoTestToolInvoker(func(string) (any, error) {
+			calls.Add(1)
+			return map[string]bool{"ok": true}, nil
+		})
+		transformer, err := New(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer transformer.Close()
+		output, err := transformer.Transform(t.Context(), textInput("requested"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks := drain(t, output)
+		if calls.Load() != 1 || len(chat.inputs) != 4 {
+			t.Fatalf("calls=%d rounds=%d", calls.Load(), len(chat.inputs))
+		}
+		terminal := ""
+		for _, chunk := range chunks {
+			if chunk.Ctrl != nil && chunk.Ctrl.Error != "" {
+				terminal = chunk.Ctrl.Error
+			}
+		}
+		if !strings.Contains(terminal, "ToolCall limit exceeded") {
+			t.Fatalf("terminal error = %q, want ToolCall limit exceeded", terminal)
+		}
+	})
+
+	t.Run("streamed text with unsolicited trailing call finishes cleanly", func(t *testing.T) {
+		chat := &scriptedChatModel{rounds: [][]*schema.Message{
+			{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-1", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"1"}`}}}}},
+			{
+				schema.AssistantMessage("spoken reply", nil),
+				{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "call-2", Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"value":"extra"}`}}}},
+			},
+		}}
+		var calls atomic.Int32
+		config := chatConfig(&componentMapResolver{chat: chat})
+		config.MaxToolCalls = 1
+		config.RecoverToolErrors = true
+		config.ToolInvoker = einoTestToolInvoker(func(string) (any, error) {
+			calls.Add(1)
+			return map[string]bool{"ok": true}, nil
+		})
+		transformer, err := New(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer transformer.Close()
+		output, err := transformer.Transform(t.Context(), textInput("requested"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks := drain(t, output)
+		if text := joinedText(chunks); text != "spoken reply" || calls.Load() != 1 || len(chat.inputs) != 2 {
+			t.Fatalf("text=%q calls=%d rounds=%d", text, calls.Load(), len(chat.inputs))
+		}
+	})
+}

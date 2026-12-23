@@ -692,3 +692,62 @@ func TestHTTPAPIKeyIdentityReachesDownstreamAndCompletion(t *testing.T) {
 		}
 	}
 }
+
+func TestCanceledHTTPRequestsDoNotReport500InternalError(t *testing.T) {
+	t.Run("api key owner lookup canceled", func(t *testing.T) {
+		status, code := apiKeyOwnerHTTPError(fmt.Errorf("wrapped: %w", context.Canceled))
+		if status != 499 || code != "REQUEST_CANCELED" {
+			t.Fatalf("apiKeyOwnerHTTPError(canceled) = (%d, %q), want (499, REQUEST_CANCELED)", status, code)
+		}
+	})
+
+	t.Run("fiber handler 500 on canceled context becomes 499", func(t *testing.T) {
+		capture := captureSlog(t)
+		app := fiber.New(fiber.Config{DisableStartupMessage: true})
+		app.Use(observeFiberRoute)
+		app.Get("/device", func(ctx *fiber.Ctx) error {
+			ctx.Set(gizlog.AuthenticatedPeerHeader, "peer-key-1")
+			ctx.Set(gizlog.APIKeyNameHeader, "key-1")
+			return ctx.Status(http.StatusInternalServerError).JSON(map[string]any{
+				"error": map[string]any{"code": "INTERNAL_ERROR", "message": "Internal Server Error"},
+			})
+		}).Name("GetDevice")
+		handler := observeHTTPHandler(fiberHTTPHandler(app), httpObservationOptions{surface: observability.SurfacePeerHTTP})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/device", nil).WithContext(ctx))
+
+		if rec.Code != 499 {
+			t.Fatalf("status = %d, want 499", rec.Code)
+		}
+		if rec.Header().Get(gizlog.AuthenticatedPeerHeader) != "peer-key-1" || rec.Header().Get(gizlog.APIKeyNameHeader) != "key-1" {
+			t.Fatalf("lost edge identity headers on 499 rewrite: %v", rec.Header())
+		}
+		record, attrs := onlyCapturedRecord(t, capture)
+		if record.Level != slog.LevelWarn || attrs["result"] != "canceled" || attrs["status"] != int64(499) || attrs["status_class"] != "4xx" || attrs["error_code"] != "REQUEST_CANCELED" {
+			t.Fatalf("record = (%v, %#v)", record.Level, attrs)
+		}
+	})
+
+	t.Run("fiber panic stays 500 even on canceled context", func(t *testing.T) {
+		capture := captureSlog(t)
+		app := fiber.New(fiber.Config{DisableStartupMessage: true})
+		app.Get("/panic", func(*fiber.Ctx) error {
+			panic("boom")
+		})
+		handler := observeHTTPHandler(fiberHTTPHandler(app), httpObservationOptions{surface: observability.SurfacePeerHTTP})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panic", nil).WithContext(ctx))
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+		record, attrs := onlyCapturedRecord(t, capture)
+		if record.Level != slog.LevelError || attrs["result"] != "panic" || attrs["status"] != int64(http.StatusInternalServerError) {
+			t.Fatalf("record = (%v, %#v)", record.Level, attrs)
+		}
+	})
+}

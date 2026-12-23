@@ -470,11 +470,17 @@ func (p *Processor) observeValue(name string, labels map[string]string, value fl
 	p.appendMetrics([]metrics.Sample{{Name: name, Labels: labels, Timestamp: p.now().UTC(), Value: value}})
 }
 
+const pendingDeletionMetricsAppendTimeout = 5 * time.Second
+
 func (p *Processor) appendMetrics(samples []metrics.Sample) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), pendingDeletionMetricsAppendTimeout)
 	defer cancel()
 	err := p.metrics.Append(ctx, samples)
 	if err != nil {
-		slog.WarnContext(ctx, "pending deletion: metrics append failed", "sample_count", len(samples))
+		slog.WarnContext(ctx, "pending deletion: metrics append failed",
+			"sample_count", len(samples),
+			"timeout", errors.Is(err, context.DeadlineExceeded),
+			"canceled", errors.Is(err, context.Canceled),
+		)
 	}
 }

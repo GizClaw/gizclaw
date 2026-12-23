@@ -294,11 +294,11 @@ func TestExtractRejectsEmptyTranscriptBeforeLLMInvocation(t *testing.T) {
 	request.Input = newTextStream(" \n\t ")
 
 	_, err := svc.Extract(context.Background(), request)
-	if !errors.Is(err, ErrInvalidOutput) {
-		t.Fatalf("Extract() error = %v, want %v", err, ErrInvalidOutput)
+	if !errors.Is(err, ErrEmptyTranscript) {
+		t.Fatalf("Extract() error = %v, want %v", err, ErrEmptyTranscript)
 	}
-	if code := SpeechExtractionErrorCode(err); code != "SPEECH_EXTRACT_ASR_INVALID_OUTPUT" {
-		t.Fatalf("SpeechExtractionErrorCode() = %q, want ASR invalid output", code)
+	if code := SpeechExtractionErrorCode(err); code != "SPEECH_EXTRACT_ASR_EMPTY_TRANSCRIPT" {
+		t.Fatalf("SpeechExtractionErrorCode() = %q, want ASR empty transcript", code)
 	}
 	for _, event := range events {
 		if strings.HasPrefix(event, "build:generator:") || strings.HasPrefix(event, "call:invoke:") {

@@ -370,7 +370,25 @@ func (o peerAgentOutput) logTerminalRouteError(
 	case genx.FailureClassProvider, genx.FailureClassTransform:
 		attrs = append(attrs, "failure_class", string(chunk.Ctrl.FailureClass))
 	}
+	if isExpectedTerminalRouteCause(chunk.Ctrl.ErrorCause) {
+		logger.WarnContext(ctx, "gizclaw: assistant route failed", attrs...)
+		return
+	}
 	logger.ErrorContext(ctx, "gizclaw: assistant route failed", attrs...)
+}
+
+func isExpectedTerminalRouteCause(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	if _, _, _, isPublic := genx.PublicErrorDetails(cause); isPublic {
+		return false
+	}
+	if errors.Is(cause, context.Canceled) {
+		return true
+	}
+	expected, ok := errors.AsType[agenthost.ExpectedTerminalError](cause)
+	return ok && expected.ExpectedTerminal()
 }
 
 func isRouteControlError(ctrl *genx.StreamCtrl) bool {

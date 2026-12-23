@@ -85,10 +85,10 @@ When a Workflow uses `toolkit.verification_model`, remote tool calls also pass
 that verifier; remote read-only hints do not bypass it. Resource reads are
 read-only operations.
 
-模型提交的 MCP 参数未通过校验时，AgentHost 返回可恢复的 `invalid_arguments`。
-对于合法的 JSON 对象，反馈会列出缺少的顶层必填参数和 schema 明确禁止的参数，
-每类最多显示六个安全字段名。反馈不包含参数值或校验器原始错误。
-同一轮中出现相同的字段错误时，反馈会要求模型停止重复调用。修正后的调用仍需重新校验和授权。
+模型提交的 MCP 与目录工具参数未通过校验时，AgentHost 返回可恢复的 `invalid_arguments`。
+对于合法的 JSON 对象，反馈会列出缺少的顶层必填参数、schema 明确禁止的参数，以及存在多余字段时
+声明支持的顶层参数名（每类均有数量上限且只含安全字段名）。反馈不包含参数值或校验器原始错误。
+同一轮中出现相同的错误反馈时，反馈会要求模型停止重复调用。修正后的调用仍需重新校验和授权。
 
 Resources and tools enter the existing ChatModel ToolCall continuation. They
 are not automatically inserted into prompts and do not execute from structured

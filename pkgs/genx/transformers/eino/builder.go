@@ -508,6 +508,7 @@ func (chatModel *streamingChatModel) Generate(
 	messages := cloneMessages(input)
 	inputMessageCount := len(messages)
 	corrections := 0
+	exhaustedRetries := 0
 	var availabilityMessage *schema.Message
 	var content strings.Builder
 	textField := chatModel.node.Outputs["text"]
@@ -631,8 +632,32 @@ func (chatModel *streamingChatModel) Generate(
 		if callState == nil {
 			return nil, fmt.Errorf("eino: ChatModel returned ToolCalls but ToolInvoker is not configured")
 		}
+		if exhausted {
+			if content.Len() > before {
+				if err := turnNotice.finish(); err != nil {
+					return nil, err
+				}
+				message.Content = content.String()
+				message.ToolCalls = nil
+				return message, nil
+			}
+			if exhaustedRetries < 2 && canRejectToolCalls(message.ToolCalls, messages) {
+				exhaustedRetries++
+				messages = append(messages, message)
+				for _, call := range message.ToolCalls {
+					messages = append(messages, &schema.Message{
+						Role:       schema.Tool,
+						Content:    toolLimitReachedResult,
+						ToolCallID: call.ID,
+						ToolName:   call.Function.Name,
+					})
+				}
+				continue
+			}
+		}
+		priorCount := len(messages)
 		messages = append(messages, message)
-		for _, call := range message.ToolCalls {
+		for idx, call := range message.ToolCalls {
 			user, err := state.inputText(ctx)
 			if err != nil {
 				return nil, err
@@ -676,14 +701,27 @@ func (chatModel *streamingChatModel) Generate(
 					return func() error { return <-published }
 				}
 			}
-			result, invokeErr := callState.InvokeWithStart(invokeCtx, toolCall, onStart)
+			result, callErr := callState.InvokeWithStart(invokeCtx, toolCall, onStart)
+			var noticeErr error
 			if stopNotice != nil {
-				var noticeErr error
 				_, noticeErr = stopNotice()
-				invokeErr = errors.Join(invokeErr, noticeErr)
 			}
-			if invokeErr != nil {
-				return nil, invokeErr
+			if noticeErr != nil {
+				return nil, errors.Join(callErr, noticeErr)
+			}
+			if !exhausted && chatModel.recoverToolErrors && errors.Is(callErr, toolrun.ErrCallLimit) && canRejectToolCalls(message.ToolCalls[idx:], messages[:priorCount], messages[priorCount+1:]) {
+				for _, remaining := range message.ToolCalls[idx:] {
+					messages = append(messages, &schema.Message{
+						Role:       schema.Tool,
+						Content:    toolLimitReachedResult,
+						ToolCallID: remaining.ID,
+						ToolName:   remaining.Function.Name,
+					})
+				}
+				break
+			}
+			if callErr != nil {
+				return nil, callErr
 			}
 			messages = append(messages, &schema.Message{
 				Role: schema.Tool, Content: result.Result,
@@ -691,6 +729,41 @@ func (chatModel *streamingChatModel) Generate(
 			})
 		}
 	}
+}
+
+const toolLimitReachedResult = `{"error":{"code":"tool_limit_reached","message":"The tool call limit for this turn has been reached. Do not call any more tools. Answer the user directly in plain text using only confirmed results."}}`
+
+func canRejectToolCalls(calls []schema.ToolCall, priorGroups ...[]*schema.Message) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(calls))
+	for _, group := range priorGroups {
+		for _, entry := range group {
+			if entry == nil {
+				continue
+			}
+			if id := strings.TrimSpace(entry.ToolCallID); id != "" {
+				seen[id] = struct{}{}
+			}
+			for _, call := range entry.ToolCalls {
+				if id := strings.TrimSpace(call.ID); id != "" {
+					seen[id] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, call := range calls {
+		id := strings.TrimSpace(call.ID)
+		if id == "" || strings.TrimSpace(call.Function.Name) == "" {
+			return false
+		}
+		if _, exists := seen[id]; exists {
+			return false
+		}
+		seen[id] = struct{}{}
+	}
+	return true
 }
 
 func (chatModel *streamingChatModel) receiveRound(

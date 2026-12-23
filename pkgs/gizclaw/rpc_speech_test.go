@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -195,6 +196,7 @@ func TestRPCSpeechExtractMapsAndSanitizesTerminalErrors(t *testing.T) {
 	}{
 		{name: "unknown alias", service: peergenx.ErrNotFound, code: rpcapi.StatusCodeNotFound, message: "speech alias not found"},
 		{name: "wrong model kind", service: peergenx.ErrInvalid, code: rpcapi.StatusCodeInvalidArgument, message: "speech extraction request is not supported"},
+		{name: "empty transcript", service: peergenx.ErrEmptyTranscript, code: rpcapi.StatusCodeInvalidArgument, message: "speech extraction produced an empty transcript"},
 		{name: "invalid invocation output", service: peergenx.ErrInvalidOutput, code: rpcapi.StatusCodeInternal, message: "speech extraction failed"},
 		{name: "provider failure", service: errors.New("secret upstream credential"), code: rpcapi.StatusCodeInternal, message: "speech extraction provider failed"},
 	}
@@ -260,6 +262,34 @@ func TestRPCSpeechExtractCompletionLogHasSafeErrorCode(t *testing.T) {
 		if strings.Contains(fmt.Sprint(value), "secret") || strings.Contains(fmt.Sprint(value), "transcript") {
 			t.Fatalf("completion attrs leaked provider content: %#v", attrs)
 		}
+	}
+}
+
+func TestRPCSpeechExtractEmptyTranscriptLogsWarnAndClientError(t *testing.T) {
+	capture := captureSlog(t)
+	service := speechServiceFuncs{
+		extract: func(context.Context, peergenx.SpeechExtractionRequest) (peergenx.SpeechExtraction, error) {
+			return peergenx.SpeechExtraction{}, peergenx.ErrEmptyTranscript
+		},
+	}
+	client, serverDone := startSpeechRPCServer(t, service, SpeechLimits{})
+	stream := newSpeechClientStream(t, client)
+	writeStandardSpeechExtractRequest(t, stream, "speech-empty")
+	response, err := stream.ReadResponseForMethod(rpcapi.RPCMethodServerSpeechExtract)
+	if err != nil {
+		t.Fatalf("ReadResponse() error = %v", err)
+	}
+	if response.Error == nil || response.Error.Code != rpcapi.StatusCodeInvalidArgument || response.Error.Message != "speech extraction produced an empty transcript" {
+		t.Fatalf("response = %+v", response)
+	}
+	readSpeechEOS(t, stream)
+	if err := stream.Close(); err != nil {
+		t.Fatalf("stream Close() error = %v", err)
+	}
+	finishSpeechRPCServer(t, client, serverDone)
+	record, attrs := onlyCapturedRecord(t, capture)
+	if record.Level != slog.LevelWarn || attrs["rpc_code"] != int64(rpcapi.StatusCodeInvalidArgument) || attrs["status_class"] != "4xx" || attrs["error_code"] != "SPEECH_EXTRACT_ASR_EMPTY_TRANSCRIPT" {
+		t.Fatalf("completion record = (%s, %#v)", record.Level, attrs)
 	}
 }
 

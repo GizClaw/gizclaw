@@ -44,7 +44,7 @@ func (h *PeerConn) inputPermission(ctx context.Context, refresh bool) peerInputP
 		stable, err := h.agentHost.WaitRuntimeRevision(waitCtx)
 		cancel()
 		if err != nil {
-			slog.WarnContext(h.logContext(), "gizclaw: input permission check failed", "stage", "runtime_revision_wait", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
+			slog.Log(h.logContext(), permissionFailureLogLevel(err), "gizclaw: input permission check failed", "stage", "runtime_revision_wait", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
 			return denied
 		}
 		revision = stable
@@ -104,7 +104,7 @@ func (h *PeerConn) readInputPermission(parent context.Context, revision uint64) 
 	run, err := h.currentRunState(ctx)
 	value.run = run
 	if err != nil {
-		slog.WarnContext(h.logContext(), "gizclaw: input permission check failed", "stage", "run_state", "runtime_revision", revision, "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
+		slog.Log(h.logContext(), permissionFailureLogLevel(err), "gizclaw: input permission check failed", "stage", "run_state", "runtime_revision", revision, "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
 		value.denial = sfuAccessCheckFailedError()
 		return value
 	}
@@ -115,10 +115,17 @@ func (h *PeerConn) readInputPermission(parent context.Context, revision uint64) 
 		}
 	}
 	if ctx.Err() != nil {
-		slog.WarnContext(h.logContext(), "gizclaw: input permission check failed", "stage", "lookup_context", "runtime_revision", revision, "timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "canceled", errors.Is(ctx.Err(), context.Canceled))
+		slog.Log(h.logContext(), permissionFailureLogLevel(ctx.Err()), "gizclaw: input permission check failed", "stage", "lookup_context", "runtime_revision", revision, "timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "canceled", errors.Is(ctx.Err(), context.Canceled))
 		value.denial = sfuAccessCheckFailedError()
 	}
 	return value
+}
+
+func permissionFailureLogLevel(err error) slog.Level {
+	if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
 }
 
 // The mandatory Event stream owns the refresh worker. Initial admission and

@@ -25,6 +25,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/apitypes"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcapi"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/internal/observability"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/system/apikey"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizlog"
@@ -481,6 +482,10 @@ func fiberHTTPHandler(app *fiber.App) http.Handler {
 			n, err := io.Copy(req.BodyWriter(), r.Body)
 			req.Header.SetContentLength(int(n))
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+					writeHTTPCanceledResponse(w)
+					return
+				}
 				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
 			}
@@ -513,9 +518,11 @@ func fiberHTTPHandler(app *fiber.App) http.Handler {
 			defer fctx.Request.CloseBodyStream()
 		}
 		fctx.SetUserValue("__local_user_context__", r.Context())
+		panicked := false
 		func() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
+					panicked = true
 					observability.MarkPanic(r.Context())
 					fctx.Response.Reset()
 					fctx.Response.SetStatusCode(http.StatusInternalServerError)
@@ -528,13 +535,28 @@ func fiberHTTPHandler(app *fiber.App) http.Handler {
 			_ = uploadBody.Close()
 		}
 
-		fctx.Response.Header.VisitAll(func(k, v []byte) {
-			w.Header().Add(string(k), string(v))
-		})
 		statusCode := fctx.Response.StatusCode()
 		if statusCode == 0 {
 			statusCode = http.StatusOK
 		}
+		if !panicked && statusCode == http.StatusInternalServerError && errors.Is(r.Context().Err(), context.Canceled) {
+			if fctx.Response.IsBodyStream() {
+				_ = fctx.Response.CloseBodyStream()
+			}
+			fctx.Response.Header.VisitAll(func(k, v []byte) {
+				key := string(k)
+				switch strings.ToLower(key) {
+				case "content-type", "content-length", "content-encoding", "transfer-encoding":
+					return
+				}
+				w.Header().Add(key, string(v))
+			})
+			writeHTTPCanceledResponse(w)
+			return
+		}
+		fctx.Response.Header.VisitAll(func(k, v []byte) {
+			w.Header().Add(string(k), string(v))
+		})
 		if fctx.Response.IsBodyStream() {
 			w.WriteHeader(statusCode)
 			defer fctx.Response.CloseBodyStream()
@@ -552,6 +574,18 @@ func fiberHTTPHandler(app *fiber.App) http.Handler {
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(responseBody)
 	})
+}
+
+func writeHTTPCanceledResponse(w http.ResponseWriter) {
+	body, err := json.Marshal(apitypes.NewErrorResponse("REQUEST_CANCELED", "request canceled"))
+	if err != nil {
+		w.WriteHeader(rpcapi.StatusCodeCancelled.HTTPStatus())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(rpcapi.StatusCodeCancelled.HTTPStatus())
+	_, _ = w.Write(body)
 }
 
 type flushWriter struct {
