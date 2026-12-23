@@ -316,4 +316,7 @@ tools were offered and the round emitted no reply. The model receives an
 `invalid_arguments` error through `tool_argument_feedback`. The invalid proposal
 stays out of tool history and never executes. A second syntax failure ends the round.
 At the call limit, the model can summarize confirmed results without tools.
-The invoker still rejects calls beyond its budget.
+The invoker still rejects calls beyond its budget; when `Config.RecoverToolErrors`
+is enabled, parallel batch overflow or an unsolicited call after exhaustion first
+receives a bounded `tool_limit_reached` tool response so the model can finish in
+plain text before terminating on repeated limit violations.

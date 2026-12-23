@@ -334,4 +334,6 @@ output `first_text`，再对齐 Audio Dock 的 `first_text`、`first_audio`；�
 即使没有校验模型，只要本轮提供了工具且尚未输出回复，模型也能通过
 `tool_argument_feedback` 收到 `invalid_arguments` 错误并重新生成一次。
 非法 JSON 不进入调用历史，也不会执行。再次出现语法错误时结束本轮。
-调用次数用完后，模型可以在没有工具的情况下根据已确认的结果作答，执行端仍拒绝超额调用。
+调用次数用完后，模型可以在没有工具的情况下根据已确认的结果作答，执行端仍拒绝超额调用；
+启用 `Config.RecoverToolErrors` 时，单次并发批量超额或用尽后仍发出的工具调用会先收到有界的
+`tool_limit_reached` 反馈以继续产出最终文本回复，重复忽略仍以超限错误结束。

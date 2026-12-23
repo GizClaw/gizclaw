@@ -85,12 +85,13 @@ When a Workflow uses `toolkit.verification_model`, remote tool calls also pass
 that verifier; remote read-only hints do not bypass it. Resource reads are
 read-only operations.
 
-When MCP arguments fail validation, AgentHost returns a recoverable
+When MCP or catalog tool arguments fail validation, AgentHost returns a recoverable
 `invalid_arguments` result. For well-formed objects it lists missing top-level
-requirements and fields forbidden by the schema, up to six safe names per group.
-Argument values and raw validator messages stay private. A repeated mismatch in
-the current turn prompts the model to stop retrying. Corrected calls still pass
-through validation and authorization.
+requirements, fields forbidden by the schema, and declared supported top-level
+parameter names when unsupported fields are supplied (each group bounded to safe
+names). Argument values and raw validator messages stay private. A repeated
+rejection in the current turn prompts the model to stop retrying. Corrected calls
+still pass through validation and authorization.
 
 Resources and tools enter the existing ChatModel ToolCall continuation. They
 are not automatically inserted into prompts and do not execute from structured
