@@ -659,6 +659,10 @@
         "empty_input": {
           "const": true
         },
+        "cancel_input": {
+          "const": true,
+          "description": "Send push-to-talk control BOS, audio BOS, and Opus packets, then end the turn with a bare control-only canceled EOS without an audio EOS. Observes an idle_timeout quiet window (250ms default) and rejects assistant content or unexpected terminal errors."
+        },
         "trim_trailing_silence": {
           "const": true
         },
@@ -789,6 +793,7 @@
             "not": {
               "anyOf": [
                 {"required": ["empty_input"]},
+                {"required": ["cancel_input"]},
                 {"required": ["overlap_input"]},
                 {"required": ["interrupt_after"]},
                 {"required": ["session"]},
@@ -838,6 +843,11 @@
                 {
                   "required": [
                     "empty_input"
+                  ]
+                },
+                {
+                  "required": [
+                    "cancel_input"
                   ]
                 },
                 {
@@ -914,6 +924,11 @@
                 },
                 {
                   "required": [
+                    "cancel_input"
+                  ]
+                },
+                {
+                  "required": [
                     "require_text"
                   ]
                 },
@@ -925,6 +940,73 @@
                 {
                   "required": [
                     "interrupt_after"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "cancel_input"
+            ]
+          },
+          "then": {
+            "properties": {
+              "mode": {
+                "const": "push-to-talk"
+              },
+              "completion": {
+                "enum": [
+                  "terminal",
+                  "input_sent"
+                ]
+              }
+            },
+            "required": [
+              "input"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "empty_input"
+                  ]
+                },
+                {
+                  "required": [
+                    "overlap_input"
+                  ]
+                },
+                {
+                  "required": [
+                    "require_text"
+                  ]
+                },
+                {
+                  "required": [
+                    "require_audio"
+                  ]
+                },
+                {
+                  "required": [
+                    "interrupt_after"
+                  ]
+                },
+                {
+                  "required": [
+                    "wait_for_history"
+                  ]
+                },
+                {
+                  "required": [
+                    "terminal_label"
+                  ]
+                },
+                {
+                  "required": [
+                    "reply_observation"
                   ]
                 }
               ]
@@ -986,6 +1068,11 @@
                 {
                   "required": [
                     "empty_input"
+                  ]
+                },
+                {
+                  "required": [
+                    "cancel_input"
                   ]
                 },
                 {

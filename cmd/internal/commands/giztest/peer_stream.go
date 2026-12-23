@@ -826,7 +826,7 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 		history = &peerStreamResponseHistory{}
 	}
 	arrivals := &peerStreamFirstResponseArrivals{history: history}
-	if (op.Mode == "push-to-talk" || op.Mode == "realtime") && !op.EmptyInput && !inputSent {
+	if (op.Mode == "push-to-talk" || op.Mode == "realtime") && !op.EmptyInput && !op.CancelInput && !inputSent {
 		arrivals.filter = &peerStreamResponseFilter{history: history, allowEarly: op.Mode == "realtime"}
 		arrivals.filter.begin(history.snapshot())
 	}
@@ -842,7 +842,7 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 			return operationResult{}, fmt.Errorf("invalid idle_timeout %q", op.IdleTimeout)
 		}
 		idleTimeout = duration
-	} else if op.EmptyInput {
+	} else if op.EmptyInput || op.CancelInput {
 		idleTimeout = emptyInputQuietWindow
 	}
 	streamID := initialStreamID
@@ -979,7 +979,12 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 			if op.Mode == "push-to-talk" {
 				arrivals.filter.begin(arrivals.history.snapshot())
 			}
-			chunks := audioInputChunks(op.Mode, id, mimeType, packets)
+			var chunks []*genx.MessageChunk
+			if op.Mode == "push-to-talk" && op.CancelInput {
+				chunks = canceledAudioInputChunks(id, mimeType, packets)
+			} else {
+				chunks = audioInputChunks(op.Mode, id, mimeType, packets)
+			}
 			heldAt := time.Now()
 			for index, chunk := range chunks {
 				if op.Mode == "push-to-talk" && index == 1 && chunk.IsBeginOfStream() {
@@ -1175,7 +1180,7 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 	}
 	baseEvidence := func() map[string]any {
 		evidence := map[string]any{"events": events, "first_transcript_ms": firstTranscriptMS, "last_event_ms": lastEventMS}
-		if op.Mode == "push-to-talk" && !inputSent && !op.EmptyInput {
+		if op.Mode == "push-to-talk" && !inputSent && !op.EmptyInput && !op.CancelInput {
 			evidence["pre_release_response_count"] = arrivals.filter.preReleaseResponses()
 		}
 		if expectedTerminal != nil {
@@ -1213,8 +1218,10 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 	textInput, _ := input.(string)
 	quietText := op.Mode == "text" && strings.TrimSpace(textInput) == "" && !firstResponse && op.RequireText != nil && !*op.RequireText && op.RequireAudio != nil && !*op.RequireAudio && idleTimeout > 0
 	emptyTurn := op.EmptyInput
-	requireText := !emptyTurn && op.ExpectedTerminalError == nil && (op.RequireText == nil || *op.RequireText)
-	requireAudio := !emptyTurn && op.ExpectedTerminalError == nil && (op.RequireAudio == nil || *op.RequireAudio)
+	cancelTurn := op.CancelInput
+	quietTurn := emptyTurn || cancelTurn
+	requireText := !quietTurn && op.ExpectedTerminalError == nil && (op.RequireText == nil || *op.RequireText)
+	requireAudio := !quietTurn && op.ExpectedTerminalError == nil && (op.RequireAudio == nil || *op.RequireAudio)
 	var firstTextDeadline, firstAudioDeadline <-chan time.Time
 	var firstTextTimer, firstAudioTimer *time.Timer
 	var firstTextTimeout, firstAudioTimeout time.Duration
@@ -1293,7 +1300,7 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 			}
 		}
 		object["response_count"] = responseCount
-		if op.Mode == "push-to-talk" && !inputSent && !op.EmptyInput {
+		if op.Mode == "push-to-talk" && !inputSent && !op.EmptyInput && !op.CancelInput {
 			object["pre_release_response_count"] = arrivals.filter.preReleaseResponses()
 		}
 		if op.Mode == "push-to-talk" || op.Mode == "realtime" {
@@ -1432,7 +1439,7 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 		}
 	}
 	responseComplete, interruptPending, replyClosed := false, false, false
-	observeReply := !firstResponse && !emptyTurn && !quietText && terminalLabel == "assistant"
+	observeReply := !firstResponse && !quietTurn && !quietText && terminalLabel == "assistant"
 	var replyTimer *time.Timer
 	var replyDeadline <-chan time.Time
 	var retainedAfterReply []nextPeerStreamResult
@@ -1534,11 +1541,13 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 			textEOSMS, audioEOSMS = 0, 0
 			armIdle()
 		case <-idle:
-			if quietText || emptyTurn {
+			if quietText || quietTurn {
 				if len(terminalErrors) != 0 {
 					kind := "whitespace input"
 					if emptyTurn {
 						kind = "empty turn"
+					} else if cancelTurn {
+						kind = "canceled turn"
 					}
 					return operationResult{}, fmt.Errorf("%s terminal error: %s", kind, strings.Join(terminalErrors, "; "))
 				}
@@ -1665,7 +1674,12 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 				if terminalError := peerStreamTerminalError(result.chunk); terminalError != "" {
 					ctrl := result.chunk.Ctrl
 					expected := op.ExpectedTerminalError
-					if expected != nil && result.chunk.IsEndOfStream() && strings.TrimSpace(ctrl.StreamID) != "" &&
+					canceledOwnTranscript := cancelTurn && result.chunk.IsEndOfStream() &&
+						label == "transcript" && streamIDMatches(actualStreamID, streamID) &&
+						isConsistentCanceledError(ctrl)
+					if canceledOwnTranscript {
+						// Expected echo of the canceled turn's transcript EOS.
+					} else if expected != nil && result.chunk.IsEndOfStream() && strings.TrimSpace(ctrl.StreamID) != "" &&
 						ctrl.ErrorCode == expected.Code && ctrl.Error == expected.Message &&
 						ctrl.Label == expected.Label && ctrl.ErrorRetryable == expected.Retryable {
 						expectedTerminal = map[string]any{
@@ -1680,15 +1694,19 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 					observedInterrupted = true
 				}
 			}
-			if emptyTurn && label == "assistant" {
+			if quietTurn && label == "assistant" {
+				turnKind := "empty turn"
+				if cancelTurn {
+					turnKind = "canceled turn"
+				}
 				switch part := result.chunk.Part.(type) {
 				case genx.Text:
 					if strings.TrimSpace(string(part)) != "" {
-						return operationResult{evidence: baseEvidence()}, fmt.Errorf("peer_stream empty turn produced assistant content")
+						return operationResult{evidence: baseEvidence()}, fmt.Errorf("peer_stream %s produced assistant content", turnKind)
 					}
 				case *genx.Blob:
 					if len(part.Data) > 0 {
-						return operationResult{evidence: baseEvidence()}, fmt.Errorf("peer_stream empty turn produced assistant content")
+						return operationResult{evidence: baseEvidence()}, fmt.Errorf("peer_stream %s produced assistant content", turnKind)
 					}
 				}
 			}
@@ -1920,12 +1938,22 @@ func invokePeerStreamOnStreamWithHistory(ctx context.Context, client *gizcli.Cli
 					if response.interrupted {
 						continue
 					}
-					if emptyTurn {
+					if quietTurn {
 						if !response.textEOS || !response.audioEOS {
 							continue
 						}
 						if response.textObserved || response.audioObserved {
-							return operationResult{evidence: baseEvidence()}, fmt.Errorf("peer_stream empty turn response %q produced assistant content (%s)", actualStreamID, counters())
+							turnKind := "empty turn"
+							if cancelTurn {
+								turnKind = "canceled turn"
+							}
+							return operationResult{evidence: baseEvidence()}, fmt.Errorf("peer_stream %s response %q produced assistant content (%s)", turnKind, actualStreamID, counters())
+						}
+						if cancelTurn {
+							// Keep observing the full quiet window after an
+							// empty assistant EOS so delayed unexpected output
+							// or terminal errors are not missed.
+							continue
 						}
 					} else {
 						if (requireText && !response.textEOS) || (requireAudio && !response.audioEOS) {
@@ -1987,6 +2015,19 @@ func (r *peerStreamResponseProgress) recordEOS(chunk *genx.MessageChunk, elapsed
 	}
 }
 
+func isConsistentCanceledError(ctrl *genx.StreamCtrl) bool {
+	if ctrl == nil {
+		return false
+	}
+	code := strings.TrimSpace(ctrl.ErrorCode)
+	msg := strings.TrimSpace(ctrl.Error)
+	if code == "" && msg == "" {
+		return false
+	}
+	return (code == "" || strings.EqualFold(code, "canceled")) &&
+		(msg == "" || strings.EqualFold(msg, "canceled"))
+}
+
 func peerStreamTerminalError(chunk *genx.MessageChunk) string {
 	if chunk == nil || chunk.Ctrl == nil {
 		return ""
@@ -2022,6 +2063,21 @@ func audioInputChunks(mode, streamID, mimeType string, packets [][]byte) []*genx
 		}
 		chunks = append(chunks, &genx.MessageChunk{Role: genx.RoleUser, Ctrl: &genx.StreamCtrl{StreamID: streamID, Label: "user", EndOfStream: true}})
 	}
+	return chunks
+}
+
+func canceledAudioInputChunks(streamID, mimeType string, packets [][]byte) []*genx.MessageChunk {
+	chunks := []*genx.MessageChunk{
+		{Role: genx.RoleUser, Ctrl: &genx.StreamCtrl{StreamID: streamID, Label: "user", BeginOfStream: true}},
+		{Role: genx.RoleUser, Part: &genx.Blob{MIMEType: mimeType}, Ctrl: &genx.StreamCtrl{StreamID: streamID, Label: "user", BeginOfStream: true}},
+	}
+	for _, packet := range packets {
+		chunks = append(chunks, &genx.MessageChunk{Role: genx.RoleUser, Part: &genx.Blob{MIMEType: mimeType, Data: packet}, Ctrl: &genx.StreamCtrl{StreamID: streamID, Label: "user"}})
+	}
+	chunks = append(chunks, &genx.MessageChunk{
+		Role: genx.RoleUser,
+		Ctrl: &genx.StreamCtrl{StreamID: streamID, Label: "user", EndOfStream: true, ErrorCode: "canceled", Error: "canceled"},
+	})
 	return chunks
 }
 

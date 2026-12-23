@@ -1,0 +1,174 @@
+{
+  "apiVersion": "gizclaw.admin/v1alpha1",
+  "kind": "ResourceList",
+  "spec": {
+    "items": [
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Credential",
+        "metadata": {"id": "doubao-asr-timeout-volc"},
+        "spec": {
+          "provider": "volc",
+          "body": {
+            "ark_api_key": "local-protocol-fixture",
+            "speech_app_id": "local-fixture",
+            "speech_api_key": "local-fixture"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "VolcTenant",
+        "metadata": {"id": "doubao-asr-timeout-volc"},
+        "spec": {
+          "credential_id": "doubao-asr-timeout-volc",
+          "endpoint": "FIXTURE_ENDPOINT/api/v3"
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Model",
+        "metadata": {"id": "doubao-asr-timeout-llm"},
+        "spec": {
+          "kind": "llm",
+          "source": "manual",
+          "provider": {"kind": "volc-tenant", "id": "doubao-asr-timeout-volc"},
+          "provider_data": {
+            "api_mode": "chat_completions",
+            "upstream_model": "doubao-seed-2-1-lite-260915",
+            "support_text_only": true,
+            "use_system_role": true,
+            "thinking_param": "thinking.type",
+            "default_thinking_level": "disabled"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Model",
+        "metadata": {"id": "doubao-asr-timeout-asr"},
+        "spec": {
+          "kind": "asr",
+          "source": "manual",
+          "provider": {"kind": "volc-tenant", "id": "doubao-asr-timeout-volc"},
+          "provider_data": {
+            "api_mode": "asr",
+            "resource_id": "volc.bigasr.sauc.duration"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Credential",
+        "metadata": {"id": "doubao-asr-timeout-speech"},
+        "spec": {
+          "provider": "minimax",
+          "body": {"api_key": "local-protocol-fixture"}
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "MiniMaxTenant",
+        "metadata": {"id": "doubao-asr-timeout-speech"},
+        "spec": {
+          "credential_id": "doubao-asr-timeout-speech",
+          "base_url": "FIXTURE_ENDPOINT"
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Voice",
+        "metadata": {"id": "doubao-asr-timeout-speech"},
+        "spec": {
+          "source": "manual",
+          "provider": {"kind": "minimax-tenant", "id": "doubao-asr-timeout-speech"},
+          "provider_data": {
+            "voice_id": "doubao-asr-timeout",
+            "model": "protocol-fixture",
+            "format": "ogg_opus"
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "Workflow",
+        "metadata": {"id": "doubao-asr-timeout"},
+        "spec": {
+          "driver": "eino",
+          "eino": {
+            "voice_adapter": {"default_voice": "speech"},
+            "graph": {
+              "name": "doubao-asr-timeout",
+              "compile": {"node_trigger_mode": "any_predecessor", "max_run_steps": 4},
+              "state": {
+                "fields": [
+                  {"name": "answer", "type": "string", "merge": "replace"}
+                ]
+              },
+              "nodes": [
+                {
+                  "id": "reply",
+                  "type": "chat_model",
+                  "model": "llm",
+                  "max_tokens": 256,
+                  "inputs": {"messages": {"from": "input.messages"}},
+                  "outputs": {"text": "answer"}
+                }
+              ],
+              "edges": [
+                {"from": "start", "to": "reply"},
+                {"from": "reply", "to": "end"}
+              ],
+              "branches": [],
+              "outputs": [
+                {
+                  "node": "reply",
+                  "field": "answer",
+                  "name": "assistant",
+                  "mime_type": "text/plain",
+                  "primary": true
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "apiVersion": "gizclaw.admin/v1alpha1",
+        "kind": "RuntimeProfile",
+        "metadata": {"id": "peer-sync-giztest"},
+        "spec": {
+          "workflows": {
+            "doubao-asr-timeout": {
+              "resource_id": "doubao-asr-timeout",
+              "ptt_asr_model": "asr",
+              "realtime_asr_model": "asr",
+              "i18n": {
+                "en": {"display_name": "Doubao ASR Timeout"},
+                "zh-CN": {"display_name": "豆包 ASR 超时回归"}
+              }
+            }
+          },
+          "resources": {
+            "models": {
+              "asr": {
+                "resource_id": "doubao-asr-timeout-asr",
+                "i18n": {"en": {"display_name": "ASR"}, "zh-CN": {"display_name": "识别"}}
+              },
+              "llm": {
+                "resource_id": "doubao-asr-timeout-llm",
+                "i18n": {"en": {"display_name": "LLM"}, "zh-CN": {"display_name": "对话模型"}}
+              }
+            },
+            "voices": {
+              "speech": {
+                "resource_id": "doubao-asr-timeout-speech",
+                "i18n": {"en": {"display_name": "Speech"}, "zh-CN": {"display_name": "语音"}}
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

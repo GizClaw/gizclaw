@@ -2322,3 +2322,169 @@ func TestPeerStreamTranscriptAndReplySeparateRoutes(t *testing.T) {
 		t.Fatalf("transcript=%q reply=%q", transcript, reply)
 	}
 }
+
+func TestCancelInputSendsBareControlCancelEOSAndObservesQuietWindow(t *testing.T) {
+	var ogg bytes.Buffer
+	if err := codecconv.OpusPacketsToOgg(&ogg, 16000, 1, testAudibleOpusPackets(t, 2)); err != nil {
+		t.Fatal(err)
+	}
+	audio := ogg.Bytes()
+
+	t.Run("accepts_canceled_transcript_eos_and_quiet_window", func(t *testing.T) {
+		stream := newFakeRelayStream()
+		var pushed []*genx.MessageChunk
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 5 {
+				pushed = append(pushed, <-stream.pushes)
+			}
+			id := pushed[0].Ctrl.StreamID
+			// Echo expected canceled transcript EOS for the canceled turn.
+			stream.in <- &genx.MessageChunk{
+				Role: genx.RoleUser,
+				Part: genx.Text(""),
+				Ctrl: &genx.StreamCtrl{StreamID: id, Label: "transcript", BeginOfStream: true, EndOfStream: true, ErrorCode: "canceled", Error: "canceled"},
+			}
+		}()
+		step := giztest.Step{
+			ID:     "cancel",
+			Client: "peer",
+			PeerStream: &giztest.PeerStreamOperation{
+				Mode:            "push-to-talk",
+				CancelInput:     true,
+				HoldBeforeAudio: "0ms",
+				IdleTimeout:     "80ms",
+			},
+		}
+		res, err := invokePeerStreamOnStream(t.Context(), nil, nil, stream, nil, "", step, audio, 0, nil)
+		<-done
+		if err != nil {
+			t.Fatalf("cancel_input turn failed: %v", err)
+		}
+		if len(pushed) != 5 {
+			t.Fatalf("pushed %d chunks, want 5 (ctrl BOS, audio BOS, 2 audio packets, bare cancel EOS)", len(pushed))
+		}
+		last := pushed[len(pushed)-1]
+		if last.Part != nil || !last.IsEndOfStream() || last.Ctrl == nil || last.Ctrl.ErrorCode != "canceled" || last.Ctrl.Error != "canceled" {
+			t.Fatalf("final chunk = %#v, want bare control cancel EOS", last)
+		}
+		if obj, _ := res.assertion.(map[string]any); obj["response_count"] != 0 {
+			t.Fatalf("response_count = %v, want 0", obj["response_count"])
+		}
+	})
+
+	t.Run("rejects_unexpected_terminal_error_during_quiet_window", func(t *testing.T) {
+		stream := newFakeRelayStream()
+		go func() {
+			var first *genx.MessageChunk
+			for i := range 5 {
+				c := <-stream.pushes
+				if i == 0 {
+					first = c
+				}
+			}
+			stream.in <- &genx.MessageChunk{
+				Role: genx.RoleModel,
+				Ctrl: &genx.StreamCtrl{StreamID: first.Ctrl.StreamID, Label: "assistant", EndOfStream: true, ErrorCode: "AGENT_OUTPUT_ERROR", Error: "code=45000081"},
+			}
+		}()
+		step := giztest.Step{
+			ID:     "cancel",
+			Client: "peer",
+			PeerStream: &giztest.PeerStreamOperation{
+				Mode:            "push-to-talk",
+				CancelInput:     true,
+				HoldBeforeAudio: "0ms",
+				IdleTimeout:     "120ms",
+			},
+		}
+		if _, err := invokePeerStreamOnStream(t.Context(), nil, nil, stream, nil, "", step, audio, 0, nil); err == nil || !strings.Contains(err.Error(), "AGENT_OUTPUT_ERROR") {
+			t.Fatalf("expected AGENT_OUTPUT_ERROR failure, got %v", err)
+		}
+	})
+
+	t.Run("rejects_conflicting_error_fields_on_canceled_transcript_echo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			msg  string
+		}{
+			{name: "unexpected_code_with_canceled_message", code: "AGENT_OUTPUT_ERROR", msg: "canceled"},
+			{name: "canceled_code_with_unexpected_message", code: "canceled", msg: "code=45000081"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stream := newFakeRelayStream()
+				go func() {
+					var first *genx.MessageChunk
+					for i := range 5 {
+						c := <-stream.pushes
+						if i == 0 {
+							first = c
+						}
+					}
+					stream.in <- &genx.MessageChunk{
+						Role: genx.RoleUser,
+						Part: genx.Text(""),
+						Ctrl: &genx.StreamCtrl{
+							StreamID:      first.Ctrl.StreamID,
+							Label:         "transcript",
+							BeginOfStream: true,
+							EndOfStream:   true,
+							ErrorCode:     tc.code,
+							Error:         tc.msg,
+						},
+					}
+				}()
+				step := giztest.Step{
+					ID:     "cancel",
+					Client: "peer",
+					PeerStream: &giztest.PeerStreamOperation{
+						Mode:            "push-to-talk",
+						CancelInput:     true,
+						HoldBeforeAudio: "0ms",
+						IdleTimeout:     "80ms",
+					},
+				}
+				if _, err := invokePeerStreamOnStream(t.Context(), nil, nil, stream, nil, "", step, audio, 0, nil); err == nil {
+					t.Fatalf("accepted conflicting transcript echo code=%q msg=%q", tc.code, tc.msg)
+				}
+			})
+		}
+	})
+
+	t.Run("keeps_observing_quiet_window_after_empty_assistant_eos", func(t *testing.T) {
+		stream := newFakeRelayStream()
+		go func() {
+			for range 5 {
+				<-stream.pushes
+			}
+			// Emit an empty assistant BOS followed by a route-wide EOS; cancel_input
+			// must continue waiting through the quiet window and catch the delayed output.
+			stream.in <- &genx.MessageChunk{
+				Role: genx.RoleModel,
+				Part: genx.Text(""),
+				Ctrl: &genx.StreamCtrl{StreamID: "empty-reply", Label: "assistant", BeginOfStream: true},
+			}
+			stream.in <- &genx.MessageChunk{
+				Role: genx.RoleModel,
+				Ctrl: &genx.StreamCtrl{StreamID: "empty-reply", Label: "assistant", EndOfStream: true},
+			}
+			time.Sleep(30 * time.Millisecond)
+			stream.in <- assistantText("late-reply", "unexpected content", false)
+		}()
+		step := giztest.Step{
+			ID:     "cancel",
+			Client: "peer",
+			PeerStream: &giztest.PeerStreamOperation{
+				Mode:            "push-to-talk",
+				CancelInput:     true,
+				HoldBeforeAudio: "0ms",
+				IdleTimeout:     "120ms",
+			},
+		}
+		if _, err := invokePeerStreamOnStream(t.Context(), nil, nil, stream, nil, "", step, audio, 0, nil); err == nil || !strings.Contains(err.Error(), "canceled turn produced assistant content") {
+			t.Fatalf("expected delayed unexpected assistant content failure, got %v", err)
+		}
+	})
+}

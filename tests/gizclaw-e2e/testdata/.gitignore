@@ -91,3 +91,6 @@
 !run-state-postgres/
 !run-state-postgres/*.go
 !run-state-postgres/*.py
+!doubao-asr-timeout/
+!doubao-asr-timeout/*.json
+!doubao-asr-timeout/*.giztest.yaml

@@ -118,6 +118,20 @@ go test -count=1 -run '^TestToolWaitNoticeGiztest$' ./cmd/internal/server
 
 同一用例用本地搜索工具验证 `tool_start_notice`。延迟 3 秒的搜索必须在返回前将提示音频送到 Peer，立即返回的搜索也必须先交付提示文本再交付正式回复。同一轮连续调用两次搜索时，只播报一次提示，两次搜索都必须执行。用例检查提示与回复的顺序以及文本和音频结束信号。
 
+## Doubao ASR 纯控制取消与 45000081 超时 Giztest
+
+```sh
+go test -count=1 -run '^TestDoubaoASRPacketWaitTimeoutGiztest$' ./cmd/internal/server
+```
+
+真实 Server、Edge、WebRTC、AudioDock、`doubaoasr` + Doubao SDK、Eino 与 `giztest` 使用本地 loopback WebSocket/HTTP 协议夹具运行 `tests/gizclaw-e2e/testdata/doubao-asr-timeout/` 下的三个场景，无需云凭据或 Docker：
+
+- `ptt-bare-cancel.giztest.yaml`：在 Push-to-Talk 音频发送后以 `peer_stream.cancel_input: true` 发送纯控制 `canceled` EOS（不发音频 EOS），验证服务端在超时门限触发前立即关闭 ASR 连接、不产生助手回复或错误，且同一 runtime 上后续 PTT 轮次正常完成。
+- `realtime-interim-timeout.giztest.yaml`：实时模式输出未定稿 interim 后注入上游 `45000081`，验证 interim 被干净结束、同一输入流上 ASR 自动重开，最终定稿转写与回复正常完成且不打挂 Eino 或重启 runtime。
+- `ptt-uplink-stall.giztest.yaml`：Push-to-Talk 轮次中途定稿一段文本后在 audio EOS 前注入 `45000081`，验证 ASR 重开不重复发送 BOS、保留 `doubao asr: attempt failed` WARN 诊断、合并交付完整回复，且同一 runtime 上后续轮次正常完成。
+
+设置 `GIZCLAW_DOUBAO_ASR_TIMEOUT_EVIDENCE` 可保留报告。该回归无 build tag，随普通 Go 测试和 race 套件执行。
+
 ## Docker 镜像来源
 
 Go, Runtime and Mem0 build bases, release package-validation containers, and
@@ -1579,10 +1593,18 @@ SFU Workspace 广播场景的回应出现在房间里的其他 client 上，而�
   而不是运行时失败。
 - `peer_stream.empty_input: true` 只对 `push-to-talk` 有效：只发送同一 StreamID 的
   纯控制 BOS/EOS，不打开音频通道，也不发送帧，匹配设备在采到第一帧之前松手的行为。
-  它与 `input`、`require_text`、`require_audio`、`interrupt_after` 和
+  它与 `input`、`cancel_input`、`require_text`、`require_audio`、`interrupt_after` 和
   `completion: first_response` 互斥。默认完成方式在输入送出后观察 `idle_timeout`
   指定的静默窗口（省略时为 250 ms），窗口内出现 assistant 文本或音频即失败；
   没有回复 EOS 也可正常完成。`completion: input_sent` 只确认输入已经送出。
+- `peer_stream.cancel_input: true` 只对带音频 `input` 的 `push-to-talk` 有效：在同一
+  StreamID 上依次发送控制 BOS、音频 BOS 与 Opus 音频包，然后只发送纯控制 `canceled` EOS
+  而不发送音频 EOS，匹配设备录音中途取消的线协议时序。它与 `empty_input`、`overlap_input`、
+  `require_text`、`require_audio`、`interrupt_after`、`wait_for_history`、
+  `terminal_label`、`reply_observation`、`expect_terminal_error`、
+  `measure_first_packet` 及 `completion: first_response` 互斥。默认完成方式在送出后观察
+  `idle_timeout` 静默窗口（省略时为 250 ms），允许匹配的 `canceled` transcript EOS 回显，
+  窗口内出现任何 assistant 内容或非预期错误终态即失败。
 - `peer_stream.trim_trailing_silence: true` 只对带音频 `input` 的 `push-to-talk` 有效：
   发送这一轮之前，runner 丢掉最后一个有声包（解码峰值约 -30 dBFS 及以上）之后的所有 Opus
   包，让 EOS 紧跟最后一个字，对应设备在最后一个字说完时就松开按键的情况。否则合成音频的
