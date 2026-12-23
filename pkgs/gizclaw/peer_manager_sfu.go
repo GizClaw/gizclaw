@@ -128,7 +128,7 @@ func (m *Manager) sfuInputAccess(
 			return false, nil
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			slog.WarnContext(gizlog.WithPeerPublicKey(ctx, caller.String()), "gizclaw: input permission lookup failed", "stage", "local_workspace", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
+			slog.Log(gizlog.WithPeerPublicKey(ctx, caller.String()), permissionFailureLogLevel(err), "gizclaw: input permission lookup failed", "stage", "local_workspace", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
 		}
 	}
 	_, err := m.sfuBindings().ResolveSFUWorkspaceBindingByName(ctx, workspaceName, caller.String())
@@ -140,7 +140,7 @@ func (m *Manager) sfuInputAccess(
 	case errors.Is(err, sfu.ErrNotMember), errors.Is(err, sfu.ErrRevoked):
 		return true, sfuAccessRevokedError()
 	default:
-		slog.WarnContext(gizlog.WithPeerPublicKey(ctx, caller.String()), "gizclaw: input permission lookup failed", "stage", "social_binding", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
+		slog.Log(gizlog.WithPeerPublicKey(ctx, caller.String()), permissionFailureLogLevel(err), "gizclaw: input permission lookup failed", "stage", "social_binding", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
 		return true, sfuAccessCheckFailedError()
 	}
 }
@@ -165,7 +165,7 @@ func (m *Manager) unboundInputAccess(
 	item, err := resources.ResolveWorkspaceForAccessCheck(ctx, workspaceName)
 	switch {
 	case err != nil:
-		slog.WarnContext(gizlog.WithPeerPublicKey(ctx, caller.String()), "gizclaw: input permission lookup failed", "stage", "unbound_workspace", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
+		slog.Log(gizlog.WithPeerPublicKey(ctx, caller.String()), permissionFailureLogLevel(err), "gizclaw: input permission lookup failed", "stage", "unbound_workspace", "timeout", errors.Is(err, context.DeadlineExceeded), "canceled", errors.Is(err, context.Canceled))
 		return true, sfuAccessCheckFailedError()
 	case strings.TrimSpace(item.WorkflowId) == socialutil.SFUWorkflowID:
 		return true, sfuAccessRevokedError()

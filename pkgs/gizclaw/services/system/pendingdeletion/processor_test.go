@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -672,5 +673,35 @@ func TestProcessorDoesNotClaimForeignHomeTask(t *testing.T) {
 	processor.process(ctx, dispatchItem{source: source, ref: refs[0]})
 	if _, err := source.GetTask(ctx, record.DeletionID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("home did not finalize: %v", err)
+	}
+}
+
+type deadlineInspectMetricsStore struct {
+	storemetrics.Store
+	remaining time.Duration
+	err       error
+}
+
+func (s *deadlineInspectMetricsStore) Append(ctx context.Context, _ []storemetrics.Sample) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		s.remaining = time.Until(deadline)
+	}
+	return s.err
+}
+
+func TestProcessorAppendMetricsUsesFiveSecondTimeoutAndLogsFailureKind(t *testing.T) {
+	store := &deadlineInspectMetricsStore{err: context.DeadlineExceeded}
+	processor := &Processor{metrics: store}
+	var logs strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	processor.appendMetrics([]storemetrics.Sample{{Name: "test_metric", Value: 1}})
+	if store.remaining < 4*time.Second || store.remaining > 6*time.Second {
+		t.Fatalf("appendMetrics deadline remaining = %s, want ~5s", store.remaining)
+	}
+	if !strings.Contains(logs.String(), "pending deletion: metrics append failed") || !strings.Contains(logs.String(), "timeout=true") {
+		t.Fatalf("appendMetrics log = %q", logs.String())
 	}
 }

@@ -125,6 +125,7 @@ const (
 	speechExtractionClassUnsupported     speechExtractionClass = "UNSUPPORTED"
 	speechExtractionClassNotConfigured   speechExtractionClass = "NOT_CONFIGURED"
 	speechExtractionClassInvalidInput    speechExtractionClass = "INVALID_INPUT"
+	speechExtractionClassEmptyTranscript speechExtractionClass = "EMPTY_TRANSCRIPT"
 	speechExtractionClassInvalidOutput   speechExtractionClass = "INVALID_OUTPUT"
 	speechExtractionClassProviderFailure speechExtractionClass = "PROVIDER_FAILURE"
 )
@@ -170,8 +171,8 @@ func SpeechExtractionErrorCode(err error) string {
 	switch failure.class {
 	case speechExtractionClassTimeout, speechExtractionClassCanceled, speechExtractionClassNotFound,
 		speechExtractionClassUnsupported, speechExtractionClassNotConfigured,
-		speechExtractionClassInvalidInput, speechExtractionClassInvalidOutput,
-		speechExtractionClassProviderFailure:
+		speechExtractionClassInvalidInput, speechExtractionClassEmptyTranscript,
+		speechExtractionClassInvalidOutput, speechExtractionClassProviderFailure:
 		class = string(failure.class)
 	default:
 		return ""
@@ -203,6 +204,8 @@ func speechExtractionFailure(stage SpeechExtractionStage, cause error) error {
 		class = speechExtractionClassNotConfigured
 	case errors.Is(cause, ErrInvalid):
 		class = speechExtractionClassInvalidInput
+	case errors.Is(cause, ErrEmptyTranscript):
+		class = speechExtractionClassEmptyTranscript
 	case errors.Is(cause, ErrInvalidOutput):
 		class = speechExtractionClassInvalidOutput
 	}
@@ -229,8 +232,7 @@ func (s *Service) Extract(ctx context.Context, request SpeechExtractionRequest) 
 		return SpeechExtraction{}, speechExtractionFailure(SpeechExtractionStageASR, err)
 	}
 	if strings.TrimSpace(transcript) == "" {
-		return SpeechExtraction{}, speechExtractionFailure(SpeechExtractionStageASR,
-			fmt.Errorf("%w: transcript is empty", ErrInvalidOutput))
+		return SpeechExtraction{}, speechExtractionFailure(SpeechExtractionStageASR, ErrEmptyTranscript)
 	}
 	if !utf8.ValidString(transcript) || len(transcript) > request.MaxTranscriptBytes {
 		return SpeechExtraction{}, speechExtractionFailure(SpeechExtractionStageASR,

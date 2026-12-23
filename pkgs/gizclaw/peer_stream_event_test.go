@@ -1715,3 +1715,80 @@ func TestSFURevokedImplementsExpectedTerminalError(t *testing.T) {
 		t.Fatalf("ErrRevoked did not report ExpectedTerminal: ok=%v", ok)
 	}
 }
+
+type publicCancelError struct{ cause error }
+
+func (e publicCancelError) Error() string { return "quota canceled" }
+func (e publicCancelError) Unwrap() error { return e.cause }
+func (e publicCancelError) PublicError() (string, string, bool) {
+	return "QUOTA_EXHAUSTED", "quota exhausted", false
+}
+
+func TestLogTerminalRouteErrorDowngradesExpectedTerminalCause(t *testing.T) {
+	tests := []struct {
+		name      string
+		cause     error
+		wantLevel slog.Level
+	}{
+		{
+			name:      "wrapped wire cancel",
+			cause:     fmt.Errorf("eino: input text Stream failed: %w", peerStreamExpectedCancelError{message: "canceled"}),
+			wantLevel: slog.LevelWarn,
+		},
+		{
+			name:      "wrapped context canceled",
+			cause:     fmt.Errorf("eino: input text Stream failed: %w", context.Canceled),
+			wantLevel: slog.LevelWarn,
+		},
+		{
+			name:      "public error wrapping cancel stays error",
+			cause:     publicCancelError{cause: context.Canceled},
+			wantLevel: slog.LevelError,
+		},
+		{
+			name:      "unexpected provider error",
+			cause:     errors.New("provider failure"),
+			wantLevel: slog.LevelError,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := captureSlog(t)
+			output := peerAgentOutput{
+				Logger:        slog.Default(),
+				PeerPublicKey: "peer-1",
+				WorkspaceName: func(context.Context) string { return "ws-1" },
+			}
+			chunk := &genx.MessageChunk{
+				Role: genx.RoleModel,
+				Part: genx.Text(""),
+				Ctrl: &genx.StreamCtrl{
+					StreamID:    "stream-1",
+					Label:       "assistant",
+					EndOfStream: true,
+				},
+			}
+			genx.SetStreamError(chunk.Ctrl, tc.cause)
+			output.logTerminalRouteError(t.Context(), chunk, make(map[string]struct{}))
+			record, attrs := onlyCapturedRecord(t, capture)
+			if record.Level != tc.wantLevel || record.Message != "gizclaw: assistant route failed" {
+				t.Fatalf("record = (%v, %q, %#v), want level %v", record.Level, record.Message, attrs, tc.wantLevel)
+			}
+		})
+	}
+}
+
+func TestPermissionFailureLogLevel(t *testing.T) {
+	if got := permissionFailureLogLevel(context.Canceled); got != slog.LevelDebug {
+		t.Fatalf("canceled level = %v, want DEBUG", got)
+	}
+	if got := permissionFailureLogLevel(fmt.Errorf("wrapped: %w", context.Canceled)); got != slog.LevelDebug {
+		t.Fatalf("wrapped canceled level = %v, want DEBUG", got)
+	}
+	if got := permissionFailureLogLevel(context.DeadlineExceeded); got != slog.LevelWarn {
+		t.Fatalf("timeout level = %v, want WARN", got)
+	}
+	if got := permissionFailureLogLevel(errors.New("store error")); got != slog.LevelWarn {
+		t.Fatalf("store error level = %v, want WARN", got)
+	}
+}

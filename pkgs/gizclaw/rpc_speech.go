@@ -309,6 +309,8 @@ func setSpeechExtractErrorCode(ctx context.Context, err error) {
 			code = "SPEECH_EXTRACT_REQUEST_TIMEOUT"
 		case errors.Is(err, context.Canceled):
 			code = "SPEECH_EXTRACT_REQUEST_CANCELED"
+		case errors.Is(err, peergenx.ErrEmptyTranscript):
+			code = "SPEECH_EXTRACT_ASR_EMPTY_TRANSCRIPT"
 		default:
 			code = "SPEECH_EXTRACT_PROVIDER_FAILURE"
 		}
@@ -712,6 +714,8 @@ func speechExtractRPCError(err error) (rpcapi.StatusCode, string) {
 		return rpcapi.StatusCodeInvalidArgument, err.Error()
 	case errors.Is(err, peergenx.ErrNotFound):
 		return rpcapi.StatusCodeNotFound, "speech alias not found"
+	case errors.Is(err, peergenx.ErrEmptyTranscript):
+		return rpcapi.StatusCodeInvalidArgument, "speech extraction produced an empty transcript"
 	case errors.Is(err, peergenx.ErrInvalidOutput):
 		return rpcapi.StatusCodeInternal, "speech extraction failed"
 	case errors.Is(err, peergenx.ErrInvalid), errors.Is(err, peergenx.ErrUnsupported):

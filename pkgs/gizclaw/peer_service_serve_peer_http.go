@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/apitypes"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/peerhttp"
+	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/api/rpcapi"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/internal/observability"
 	runtimepeer "github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/runtime/peer"
 	"github.com/GizClaw/gizclaw-go/pkgs/gizclaw/services/system/apikey"
@@ -250,17 +251,27 @@ func (s *PeerService) validateAPIKeyOwner(ctx context.Context, publicKey giznet.
 func writeFiberAPIKeyOwnerError(ctx *fiber.Ctx, err error) {
 	status, code := apiKeyOwnerHTTPError(err)
 	ctx.Status(status)
-	_ = ctx.JSON(apitypes.NewErrorResponse(code, http.StatusText(status)))
+	_ = ctx.JSON(apitypes.NewErrorResponse(code, httpStatusMessage(status)))
 }
 
 func writeHTTPAPIKeyOwnerError(w http.ResponseWriter, err error) {
 	status, code := apiKeyOwnerHTTPError(err)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(apitypes.NewErrorResponse(code, http.StatusText(status)))
+	_ = json.NewEncoder(w).Encode(apitypes.NewErrorResponse(code, httpStatusMessage(status)))
+}
+
+func httpStatusMessage(status int) string {
+	if status == rpcapi.StatusCodeCancelled.HTTPStatus() {
+		return "request canceled"
+	}
+	return http.StatusText(status)
 }
 
 func apiKeyOwnerHTTPError(err error) (int, string) {
+	if errors.Is(err, context.Canceled) {
+		return rpcapi.StatusCodeCancelled.HTTPStatus(), "REQUEST_CANCELED"
+	}
 	if errors.Is(err, runtimepeer.ErrPeerPendingDeletion) {
 		return http.StatusConflict, runtimepeer.PeerPendingDeletionCode
 	}
