@@ -114,6 +114,122 @@ func TestAudioDockCommitsOnlyDefiniteASRText(t *testing.T) {
 	}
 }
 
+func TestCanceledTextTranscriptDiscardsTurnWithoutFailingStream(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []*genx.MessageChunk
+	}{
+		{
+			name: "text_eos_error_code_canceled",
+			chunks: []*genx.MessageChunk{
+				textChunk("turn-1", "partial", true, false),
+				{Role: genx.RoleUser, Part: genx.Text(""), Ctrl: &genx.StreamCtrl{StreamID: "turn-1", EndOfStream: true, ErrorCode: "canceled", Error: "canceled"}},
+			},
+		},
+		{
+			name: "text_eos_error_code_stream_canceled",
+			chunks: []*genx.MessageChunk{
+				textChunk("turn-1", "", true, false),
+				{Role: genx.RoleUser, Part: genx.Text(""), Ctrl: &genx.StreamCtrl{StreamID: "turn-1", EndOfStream: true, ErrorCode: "STREAM_CANCELED", Error: "user canceled"}},
+			},
+		},
+		{
+			name: "single_chunk_bos_eos_canceled",
+			chunks: []*genx.MessageChunk{
+				genx.NewBeginOfStream("turn-1"),
+				{Role: genx.RoleUser, Part: genx.Text(""), Ctrl: &genx.StreamCtrl{StreamID: "turn-1", BeginOfStream: true, EndOfStream: true, ErrorCode: "canceled", Error: "canceled"}},
+			},
+		},
+		{
+			name: "bare_control_cancel_eos_while_in_text",
+			chunks: []*genx.MessageChunk{
+				textChunk("turn-1", "partial", true, false),
+				{Role: genx.RoleUser, Ctrl: &genx.StreamCtrl{StreamID: "turn-1", EndOfStream: true, ErrorCode: "canceled", Error: "canceled"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			chat := &fakeChatModel{chunks: []*schema.Message{schema.AssistantMessage("ok", nil)}}
+			core, err := New(ctx, chatConfig(&componentMapResolver{chat: chat}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := newInputBuilder()
+			for _, chunk := range tc.chunks {
+				if err := input.Add(chunk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			addTextTurn(t, input, "follow up")
+			if err := input.Done(genx.Usage{}); err != nil {
+				t.Fatal(err)
+			}
+			output, err := core.Transform(ctx, input.Stream())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := joinedText(drain(t, output))
+			if got != "ok" {
+				t.Fatalf("reply = %q, want %q", got, "ok")
+			}
+			chat.mu.Lock()
+			calls := len(chat.inputs)
+			var users []string
+			if calls == 1 {
+				for _, msg := range chat.inputs[0] {
+					if msg.Role == schema.User {
+						users = append(users, msg.Content)
+					}
+				}
+			}
+			chat.mu.Unlock()
+			if calls != 1 || !slices.Equal(users, []string{"follow up"}) {
+				t.Fatalf("ChatModel calls=%d users=%q, want 1 call with [follow up]", calls, users)
+			}
+		})
+	}
+
+	// Non-cancellation error codes must still fail Eino.
+	t.Run("non_cancel_error_code_still_fails", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		chat := &fakeChatModel{chunks: []*schema.Message{schema.AssistantMessage("ok", nil)}}
+		core, err := New(ctx, chatConfig(&componentMapResolver{chat: chat}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := newInputBuilder()
+		if err := input.Add(textChunk("turn-1", "partial", true, false)); err != nil {
+			t.Fatal(err)
+		}
+		if err := input.Add(&genx.MessageChunk{
+			Role: genx.RoleUser,
+			Part: genx.Text(""),
+			Ctrl: &genx.StreamCtrl{StreamID: "turn-1", EndOfStream: true, ErrorCode: "UPSTREAM_ERROR", Error: "canceled"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := input.Done(genx.Usage{}); err != nil {
+			t.Fatal(err)
+		}
+		output, err := core.Transform(ctx, input.Stream())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			_, err := output.Next()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					t.Fatal("expected input text Stream failed error, got EOF")
+				}
+				return
+			}
+		}
+	})
+}
+
 func TestAudioDockInterimInterruptsBeforeDefiniteText(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

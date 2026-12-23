@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GizClaw/doubao-speech-go"
@@ -226,6 +227,10 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 	var sessionSourceChunk *genx.MessageChunk
 	var sessionRoute *doubaoASRRouteState
 	var lastSessionTranscriptBegan bool
+	var activeTranscriptBegan bool
+	var realtimeSegmentStreamID string
+	var sessionNextSegment *atomic.Int64
+	realtimeNextSegment := 1
 	type historyRouteKey struct {
 		streamID string
 		mimeType string
@@ -269,13 +274,16 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		historyRoutes[key] = struct{}{}
 		return output.Push(historyUserAudioBOSChunk(streamID, mimeType))
 	}
-	closeHistoryRoute := func(key historyRouteKey, cause error) error {
+	closeHistoryRoute := func(key historyRouteKey, cause error, errorCode string) error {
 		delete(historyRoutes, key)
 		terminal := historyUserAudioEOSChunk(key.streamID, key.mimeType)
 		genx.SetStreamError(terminal.Ctrl, cause)
+		if terminal.Ctrl.ErrorCode == "" && errorCode != "" {
+			terminal.Ctrl.ErrorCode = errorCode
+		}
 		return output.Push(terminal)
 	}
-	closeHistoryStream := func(streamID, fallbackMIME string, cause error) error {
+	closeHistoryStream := func(streamID, fallbackMIME string, cause error, errorCode string) error {
 		keys := make([]historyRouteKey, 0)
 		for key := range historyRoutes {
 			if key.streamID == streamID {
@@ -293,7 +301,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			return strings.Compare(a.mimeType, b.mimeType)
 		})
 		for _, key := range keys {
-			if err := closeHistoryRoute(key, cause); err != nil {
+			if err := closeHistoryRoute(key, cause, errorCode); err != nil {
 				return err
 			}
 		}
@@ -311,7 +319,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			return strings.Compare(a.mimeType, b.mimeType)
 		})
 		for _, key := range keys {
-			if err := closeHistoryRoute(key, nil); err != nil {
+			if err := closeHistoryRoute(key, nil, ""); err != nil {
 				return err
 			}
 		}
@@ -335,16 +343,29 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		sessionStartedAt = time.Time{}
 		sentAudioDuration = 0
 		historyAudio = nil
+		var nextSegment *atomic.Int64
 		if t.emitInterim {
 			historyAudio = newDoubaoASRHistoryAudioBuffer(cfg)
+			baseID := ""
+			if sourceChunk != nil && sourceChunk.Ctrl != nil {
+				baseID = strings.TrimSpace(sourceChunk.Ctrl.StreamID)
+			}
+			if baseID != realtimeSegmentStreamID {
+				realtimeSegmentStreamID = baseID
+				realtimeNextSegment = 1
+			}
+			nextSegment = &atomic.Int64{}
+			nextSegment.Store(int64(realtimeNextSegment))
 		}
+		sessionNextSegment = nextSegment
 		sessionSourceChunk = sourceChunk
-		lastSessionTranscriptBegan = false
+		lastSessionTranscriptBegan = activeTranscriptBegan
+		initialTranscriptOpen := !t.emitInterim && activeTranscriptBegan
 		resultsCh = make(chan *genx.MessageChunk, 100)
 		resultsDone = make(chan error, 1)
 		resultsForwarded = make(chan struct{})
 		providerDone := make(chan error, 1)
-		go t.receiveResults(ctx, session, sessionSourceChunk, sessionRoute, historyAudio, resultsCh, providerDone)
+		go t.receiveResults(ctx, session, sessionSourceChunk, sessionRoute, historyAudio, initialTranscriptOpen, nextSegment, resultsCh, providerDone)
 		// Forward results to output as they arrive
 		forwarded := resultsForwarded
 		resultStream := resultsCh
@@ -356,7 +377,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			}
 			err := <-providerDone
 			completed <- err
-			if err != nil && ctx.Err() == nil && next.ctx.Err() == nil && (!t.emitInterim || !isRecoverableRealtimeSessionError(err)) {
+			if err != nil && ctx.Err() == nil && next.ctx.Err() == nil && !isRecoverablePacketWaitTimeout(err) {
 				_ = output.Fail(err)
 			}
 		}()
@@ -393,8 +414,15 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 	}
 
 	clearSession := func() {
-		if sessionRoute != nil {
-			lastSessionTranscriptBegan = sessionRoute.transcriptStarted()
+		if sessionRoute != nil && sessionRoute.transcriptStarted() {
+			lastSessionTranscriptBegan = true
+			activeTranscriptBegan = true
+		}
+		if sessionNextSegment != nil {
+			if n := int(sessionNextSegment.Load()); n > 0 {
+				realtimeNextSegment = n
+			}
+			sessionNextSegment = nil
 		}
 		if session != nil {
 			_ = session.Close()
@@ -419,14 +447,19 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		sessionSourceChunk = nil
 		sessionRoute = nil
 	}
-	emitTranscriptEOS := func(sourceChunk *genx.MessageChunk, cause error) error {
-		if !lastSessionTranscriptBegan {
+	emitTranscriptEOS := func(sourceChunk *genx.MessageChunk, cause error, errorCode string) error {
+		if !lastSessionTranscriptBegan && !activeTranscriptBegan {
 			if err := output.Push(transcriptTextChunk(sourceChunk, "", true, false)); err != nil {
 				return err
 			}
 		}
+		lastSessionTranscriptBegan = false
+		activeTranscriptBegan = false
 		terminal := transcriptTextChunk(sourceChunk, "", false, true)
 		genx.SetStreamError(terminal.Ctrl, cause)
+		if terminal.Ctrl.ErrorCode == "" && errorCode != "" {
+			terminal.Ctrl.ErrorCode = errorCode
+		}
 		return output.Push(terminal)
 	}
 
@@ -461,12 +494,23 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			return nil
 		}
 		if completed, err := reapCompletedSession(); completed {
-			if t.emitInterim && isRecoverableRealtimeSessionError(err) {
+			if isRecoverablePacketWaitTimeout(err) {
 				return nil
 			}
 			return err
 		}
 		if err := ctx.Err(); err != nil {
+			clearSession()
+			return err
+		}
+		drainTimeout := func(err error) error {
+			if isRecoverablePacketWaitTimeout(err) {
+				if resultsForwarded != nil {
+					<-resultsForwarded
+				}
+				clearSession()
+				return nil
+			}
 			clearSession()
 			return err
 		}
@@ -485,28 +529,24 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 				return sendErr == nil
 			})
 			if sendErr != nil {
-				clearSession()
-				return sendErr
+				return drainTimeout(sendErr)
 			}
 		}
 		finalSent := false
 		if remainingAudio := packetBuffer.flush(); len(remainingAudio) > 0 {
 			if err := sendAudio(remainingAudio, true); err != nil {
-				clearSession()
-				return err
+				return drainTimeout(err)
 			}
 			finalSent = true
 		}
 		if !finalSent && len(pendingAudio) > 0 {
 			if err := sendAudio(pendingAudio, true); err != nil {
-				clearSession()
-				return err
+				return drainTimeout(err)
 			}
 			pendingAudio = nil
 		} else if !finalSent {
 			if err := sendAudio(nil, true); err != nil {
-				clearSession()
-				return err
+				return drainTimeout(err)
 			}
 		}
 		var err error
@@ -534,13 +574,13 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			clearSession()
 			return fmt.Errorf("doubao asr: finalization timeout after %s", t.finalizeTimeout)
 		}
-		if t.emitInterim && isRecoverableRealtimeSessionError(err) {
+		if isRecoverablePacketWaitTimeout(err) {
 			return nil
 		}
 		return err
 	}
-	interruptSession := func(cause error) error {
-		if session == nil {
+	interruptSession := func(cause error, errorCode string) error {
+		if session == nil && !activeTranscriptBegan && len(historyRoutes) == 0 {
 			return nil
 		}
 		interruptedSource := sessionSourceChunk
@@ -552,9 +592,11 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			interruptedSource = sourceChunkForStream(lastChunk, interruptedID)
 		}
 		if sessionRoute != nil {
-			sessionRoute.interruptWithError(cause)
+			sessionRoute.interruptWithErrorCode(cause, errorCode)
 		}
-		_ = session.Close()
+		if session != nil {
+			_ = session.Close()
+		}
 		if resultsForwarded != nil {
 			<-resultsForwarded
 		}
@@ -562,12 +604,15 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		if !t.emitInterim {
 			// A replacement must retire the old input's History channels even
 			// when it interrupts recognition before that input's audio EOS.
-			if err := closeHistoryStream(interruptedID, "audio/pcm", cause); err != nil {
+			if err := closeHistoryStream(interruptedID, "audio/pcm", cause, errorCode); err != nil {
 				return err
 			}
-			if err := emitTranscriptEOS(interruptedSource, cause); err != nil {
+			if err := emitTranscriptEOS(interruptedSource, cause, errorCode); err != nil {
 				return err
 			}
+		} else {
+			lastSessionTranscriptBegan = false
+			activeTranscriptBegan = false
 		}
 		return nil
 	}
@@ -585,7 +630,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 				return
 			}
 			// EOF: finish current session
-			hadSession := session != nil
+			hadSession := session != nil || activeTranscriptBegan
 			sourceChunk := sessionSourceChunk
 			if sourceChunk == nil {
 				sourceChunk = lastChunk
@@ -600,7 +645,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 				}
 			}
 			if hadSession && !t.emitInterim {
-				if err := emitTranscriptEOS(sourceChunk, nil); err != nil {
+				if err := emitTranscriptEOS(sourceChunk, nil, ""); err != nil {
 					return
 				}
 			}
@@ -612,7 +657,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		}
 		if sessionRoute != nil && sessionRoute.interruption() != "" {
 			discardStreamID, _ = sessionRoute.current()
-			if err := interruptSession(sessionRoute.interruptionCause()); err != nil {
+			if err := interruptSession(sessionRoute.interruptionCause(), sessionRoute.interruptionErrorCode()); err != nil {
 				output.CloseWithError(err)
 				return
 			}
@@ -627,8 +672,8 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		lastChunk = chunk
 		if chunk.IsBeginOfStream() && chunk.Ctrl != nil && strings.TrimSpace(chunk.Ctrl.StreamID) != "" {
 			nextStreamID := strings.TrimSpace(chunk.Ctrl.StreamID)
-			if session != nil && activeStreamID != "" && nextStreamID != activeStreamID {
-				if err := interruptSession(errors.New("interrupted")); err != nil {
+			if (session != nil || activeTranscriptBegan || len(historyRoutes) > 0) && activeStreamID != "" && nextStreamID != activeStreamID {
+				if err := interruptSession(errors.New("interrupted"), ""); err != nil {
 					output.CloseWithError(err)
 					return
 				}
@@ -650,7 +695,11 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 					// The input channel failed; its outer transport remains usable.
 					// Retire and join this session without finalizing buffered audio.
 					discardStreamID = resolveStreamID(chunk)
-					if err := interruptSession(cause); err != nil {
+					errorCode := ""
+					if chunk.Ctrl != nil {
+						errorCode = chunk.Ctrl.ErrorCode
+					}
+					if err := interruptSession(cause, errorCode); err != nil {
 						output.CloseWithError(err)
 						return
 					}
@@ -675,7 +724,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 					sourceChunk = sourceChunkForStream(chunk, historyStreamID)
 				}
 				if !t.emitInterim {
-					if err := closeHistoryStream(historyStreamID, blob.MIMEType, nil); err != nil {
+					if err := closeHistoryStream(historyStreamID, blob.MIMEType, nil, ""); err != nil {
 						return
 					}
 				}
@@ -686,14 +735,39 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 				}
 				if finishingRoute != nil && finishingRoute.interruption() != "" {
 					discardStreamID, _ = finishingRoute.current()
+					activeStreamID = ""
 					continue
 				}
 				if !t.emitInterim {
-					if err := emitTranscriptEOS(sourceChunk, nil); err != nil {
+					if err := emitTranscriptEOS(sourceChunk, nil, ""); err != nil {
 						return
 					}
 				}
+				activeStreamID = ""
 				continue
+			}
+			if chunk.Part == nil {
+				if cause := genx.StreamError(chunk.Ctrl); cause != nil && (session != nil || activeTranscriptBegan || len(historyRoutes) > 0) {
+					streamID := ""
+					errorCode := ""
+					if chunk.Ctrl != nil {
+						streamID = strings.TrimSpace(chunk.Ctrl.StreamID)
+						errorCode = chunk.Ctrl.ErrorCode
+					}
+					if streamID == "" || streamID == activeStreamID {
+						if err := ctx.Err(); err != nil {
+							output.CloseWithError(err)
+							return
+						}
+						discardStreamID = resolveStreamID(chunk)
+						if err := interruptSession(cause, errorCode); err != nil {
+							output.CloseWithError(err)
+							return
+						}
+						activeStreamID = ""
+						continue
+					}
+				}
 			}
 			// Non-audio EoS: pass through
 			if err := output.Push(chunk); err != nil {
@@ -705,7 +779,7 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 		// Handle audio blob
 		if blob, ok := chunk.Part.(*genx.Blob); ok && isAudioMIME(blob.MIMEType) {
 			if completed, err := reapCompletedSession(); completed && err != nil {
-				if !t.emitInterim || !isRecoverableRealtimeSessionError(err) {
+				if !isRecoverablePacketWaitTimeout(err) {
 					output.CloseWithError(err)
 					return
 				}
@@ -758,13 +832,30 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 			}
 			if len(audioData) > 0 {
 				var sendErr error
+				sendWithTimeoutReopen := func(audio []byte) error {
+					err := sendAudio(audio, false)
+					if err == nil || !isRecoverablePacketWaitTimeout(err) {
+						return err
+					}
+					if resultsForwarded != nil {
+						<-resultsForwarded
+					}
+					clearSession()
+					if err := startSession(cfg, sourceChunkForStream(chunk, historyStreamID)); err != nil {
+						return err
+					}
+					if historyAudio != nil && len(audio) > 0 {
+						historyAudio.appendChunk(chunk, historyStreamID, audio, cfg)
+					}
+					return sendAudio(audio, false)
+				}
 				sendPacket := func(audio []byte) bool {
 					if sessionConfig.isPCM() || t.emitInterim {
-						sendErr = sendAudio(audio, false)
+						sendErr = sendWithTimeoutReopen(audio)
 						return sendErr == nil
 					}
 					if len(pendingAudio) > 0 {
-						sendErr = sendAudio(pendingAudio, false)
+						sendErr = sendWithTimeoutReopen(pendingAudio)
 						if sendErr != nil {
 							return false
 						}
@@ -785,7 +876,9 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 					if sessionRoute != nil && sessionRoute.interruption() != "" {
 						continue
 					}
-					session.Close()
+					if session != nil {
+						session.Close()
+					}
 					output.CloseWithError(sendErr)
 					return
 				}
@@ -799,12 +892,13 @@ func (t *Transformer) transformLoop(parentCtx context.Context, input genx.Stream
 	}
 }
 
-func isRecoverableRealtimeSessionError(err error) bool {
-	if err == nil {
-		return true
-	}
+func isRecoverablePacketWaitTimeout(err error) bool {
 	providerErr, ok := doubaospeech.AsError(err)
 	return ok && providerErr.Code == doubaoASRPacketWaitTimeout
+}
+
+func isRecoverableRealtimeSessionError(err error) bool {
+	return err == nil || isRecoverablePacketWaitTimeout(err)
 }
 
 func (t *Transformer) prepareAudioBlob(blob *genx.Blob, target *doubaoASRSessionConfig, rawOpusDecoder **opus.Decoder, pcmInput **codecconv.PCM16Converter) ([]byte, doubaoASRSessionConfig, error) {
@@ -991,11 +1085,12 @@ type doubaoASRHistoryAudioBuffer struct {
 }
 
 type doubaoASRRouteState struct {
-	mu              sync.RWMutex
-	streamID        string
-	generation      uint64
-	transcriptBegan bool
-	terminalCause   error
+	mu                sync.RWMutex
+	streamID          string
+	generation        uint64
+	transcriptBegan   bool
+	terminalCause     error
+	terminalErrorCode string
 }
 
 func newDoubaoASRRouteState(chunk *genx.MessageChunk) *doubaoASRRouteState {
@@ -1059,11 +1154,16 @@ func (s *doubaoASRRouteState) interrupt(errorText string) {
 }
 
 func (s *doubaoASRRouteState) interruptWithError(cause error) {
+	s.interruptWithErrorCode(cause, "")
+}
+
+func (s *doubaoASRRouteState) interruptWithErrorCode(cause error, errorCode string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.terminalCause = cause
+	s.terminalErrorCode = errorCode
 	s.mu.Unlock()
 }
 
@@ -1074,6 +1174,15 @@ func (s *doubaoASRRouteState) interruptionCause() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.terminalCause
+}
+
+func (s *doubaoASRRouteState) interruptionErrorCode() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.terminalErrorCode
 }
 
 func (s *doubaoASRRouteState) interruption() string {
@@ -1372,7 +1481,7 @@ func splitDoubaoASRAudio(data []byte, chunkSize int) iter.Seq[[]byte] {
 	}
 }
 
-func (t *Transformer) receiveResults(ctx context.Context, session doubaoASRSession, lastChunk *genx.MessageChunk, route *doubaoASRRouteState, historyAudio *doubaoASRHistoryAudioBuffer, resultsCh chan<- *genx.MessageChunk, done chan<- error) {
+func (t *Transformer) receiveResults(ctx context.Context, session doubaoASRSession, lastChunk *genx.MessageChunk, route *doubaoASRRouteState, historyAudio *doubaoASRHistoryAudioBuffer, initialTranscriptOpen bool, nextSegment *atomic.Int64, resultsCh chan<- *genx.MessageChunk, done chan<- error) {
 	defer close(resultsCh)
 	// finish reports the session's billed audio before its completion, so
 	// callers that observe the completion also observe the usage.
@@ -1393,9 +1502,14 @@ func (t *Transformer) receiveResults(ctx context.Context, session doubaoASRSessi
 	lastUtteranceCount := 0
 	lastFinal := false
 	sawInterimText := false
-	transcriptOpen := false
+	transcriptOpen := initialTranscriptOpen
 	transcriptDefinite := false
 	transcriptSegment := 1
+	if nextSegment != nil {
+		if n := int(nextSegment.Load()); n > 0 {
+			transcriptSegment = n
+		}
+	}
 	baseStreamID := ""
 	routeGeneration := uint64(0)
 	if lastChunk != nil && lastChunk.Ctrl != nil {
@@ -1417,6 +1531,9 @@ func (t *Transformer) receiveResults(ctx context.Context, session doubaoASRSessi
 		baseStreamID = streamID
 		routeGeneration = generation
 		transcriptSegment = 1
+		if nextSegment != nil {
+			nextSegment.Store(1)
+		}
 	}
 	streamCtrl := func(begin, end bool, errText string) *genx.StreamCtrl {
 		ctrl := &genx.StreamCtrl{
@@ -1502,13 +1619,19 @@ func (t *Transformer) receiveResults(ctx context.Context, session doubaoASRSessi
 		}
 		if cause := route.interruptionCause(); cause != nil {
 			genx.SetStreamError(outChunk.Ctrl, cause)
+			if code := route.interruptionErrorCode(); outChunk.Ctrl.ErrorCode == "" && code != "" {
+				outChunk.Ctrl.ErrorCode = code
+			}
 		}
 		resultsCh <- outChunk
 		transcriptOpen = false
 		transcriptDefinite = false
 		lastInterimText = ""
-		if errText == "" {
+		if errText == "" || errText == "interrupted" {
 			transcriptSegment++
+			if nextSegment != nil {
+				nextSegment.Store(int64(transcriptSegment))
+			}
 		}
 	}
 
@@ -1517,6 +1640,13 @@ func (t *Transformer) receiveResults(ctx context.Context, session doubaoASRSessi
 			if interrupted := route.interruption(); interrupted != "" {
 				closeTranscript(interrupted)
 				finish(nil)
+				return
+			}
+			if isRecoverablePacketWaitTimeout(err) {
+				if t.emitInterim && transcriptOpen {
+					closeTranscript("interrupted")
+				}
+				finish(err)
 				return
 			}
 			closeTranscript(err.Error())

@@ -1488,7 +1488,9 @@ func (r *inputRouter) routeInput() {
 		defer r.asrInput.Close()
 	}
 	var routedAudioID string
+	var routedAudioMIME string
 	audioRouted := false
+	audioOpen := false
 	var announcedAudioID string
 	audioAnnounced := false
 	var transcriptID string
@@ -1535,11 +1537,41 @@ func (r *inputRouter) routeInput() {
 			if r.agentAudio {
 				r.inputTexts.interrupt()
 			}
+			nextID := dockStreamID(chunk)
+			mimeType, hasMIME := chunk.MIMEType()
+			isAudioBOS := hasMIME && strings.HasPrefix(mimeType, "audio/")
+			if r.asrInput != nil && audioOpen && routedAudioID != "" && nextID != routedAudioID && !isAudioBOS {
+				// A non-audio BOS (such as an abort or a new control route whose
+				// audio has not begun) supersedes the open ASR audio route; close
+				// ASR immediately instead of leaving its provider session idle.
+				interruptMIME := routedAudioMIME
+				if interruptMIME == "" {
+					interruptMIME = "audio/pcm"
+				}
+				interrupt := &genx.MessageChunk{
+					Role: genx.RoleUser,
+					Part: &genx.Blob{MIMEType: interruptMIME},
+					Ctrl: &genx.StreamCtrl{
+						StreamID:    routedAudioID,
+						EndOfStream: true,
+						Error:       "interrupted",
+					},
+				}
+				if err := r.asrInput.Push(interrupt); err != nil {
+					if r.ctx.Err() == nil && !errors.Is(err, io.ErrClosedPipe) {
+						r.fail(fmt.Errorf("audiodock: interrupt superseded ASR audio: %w", err))
+					}
+					return
+				}
+				audioOpen = false
+				routedAudioID = ""
+				routedAudioMIME = ""
+			}
 			audioRouted = false
 			if chunk.Part == nil {
-				announcedAudioID, audioAnnounced = dockStreamID(chunk), true
+				announcedAudioID, audioAnnounced = nextID, true
 			}
-			if !r.sendInputEvent(true, dockStreamID(chunk)) {
+			if !r.sendInputEvent(true, nextID) {
 				return
 			}
 		}
@@ -1548,14 +1580,43 @@ func (r *inputRouter) routeInput() {
 			if mimeType, ok := chunk.MIMEType(); ok && strings.HasPrefix(mimeType, "audio/") {
 				target = r.asrInput
 				routedAudioID, audioRouted = dockStreamID(chunk), true
-			} else if chunk.Part == nil && chunk.IsEndOfStream() && audioRouted &&
-				dockStreamID(chunk) == routedAudioID && genx.StreamError(chunk.Ctrl) == nil {
-				// Control EOS can arrive before audio EOS while RTP drains.
-				// Once this input has audio, ASR owns its transcript terminal;
-				// control EOS must not commit a partial recognition result.
-				continue
+				routedAudioMIME = mimeType
+				audioOpen = !chunk.IsEndOfStream()
+			} else if chunk.Part == nil && chunk.IsEndOfStream() && (audioRouted || audioOpen) &&
+				(dockStreamID(chunk) == "" || dockStreamID(chunk) == routedAudioID) {
+				if genx.StreamError(chunk.Ctrl) == nil {
+					// Control EOS can arrive before audio EOS while RTP drains.
+					// Once this input has audio, ASR owns its transcript terminal;
+					// control EOS must not commit a partial recognition result.
+					continue
+				}
+				if audioOpen {
+					// A bare control-only cancel/error EOS terminates the open
+					// audio route; forward it to ASR with the active audio MIME
+					// so ASR closes its provider session immediately instead of
+					// timing out waiting for the next audio packet.
+					audioCancel := chunk.Clone()
+					if audioCancel.Ctrl == nil {
+						audioCancel.Ctrl = &genx.StreamCtrl{EndOfStream: true}
+					}
+					if strings.TrimSpace(audioCancel.Ctrl.StreamID) == "" {
+						audioCancel.Ctrl.StreamID = routedAudioID
+					}
+					cancelMIME := routedAudioMIME
+					if cancelMIME == "" {
+						cancelMIME = "audio/pcm"
+					}
+					audioCancel.Part = &genx.Blob{MIMEType: cancelMIME}
+					chunk = audioCancel
+					target = r.asrInput
+					audioOpen = false
+					audioRouted = false
+					routedAudioID = ""
+					routedAudioMIME = ""
+				}
 			} else if _, text := chunk.Part.(genx.Text); text {
 				audioRouted = false
+				audioOpen = false
 			}
 		}
 		if target == r.asrInput && chunk.IsBeginOfStream() && (!audioAnnounced || announcedAudioID != dockStreamID(chunk)) {

@@ -121,6 +121,14 @@ func (s *peerRealtimeSource) bindAudioStreamIDLocked(chunk *genx.MessageChunk) *
 	if s == nil || chunk == nil {
 		return chunk
 	}
+	if chunk.Part == nil && chunk.IsEndOfStream() && chunk.Ctrl != nil &&
+		s.audioStreamID != "" &&
+		(chunk.Ctrl.StreamID == "" || chunk.Ctrl.StreamID == s.audioStreamID) &&
+		genx.StreamError(chunk.Ctrl) != nil {
+		s.audioStreamID = ""
+		s.audioMIMEType = ""
+		return chunk
+	}
 	blob, _ := chunk.Part.(*genx.Blob)
 	if !isOpusBlob(blob) && (blob == nil || blob.OriginalAudio == nil && !blob.ConcealedAudio) {
 		return chunk
