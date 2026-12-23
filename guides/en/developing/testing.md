@@ -120,6 +120,20 @@ go test -count=1 -run '^TestNativePromptPreservesTwoTurnModelHistory$' ./pkgs/gi
 
 Two fixed inputs run through the native Eino Graph, production Eino/GenX adapter and a local HTTP/SSE model fixture. The regression checks system instructions, previous user/assistant ordering, the current user last, delivered model output and configured completion-token limits. State and Memory use controlled fixture stores; no provider credentials are required. This verifies message and History contracts.
 
+## Doubao ASR bare cancel and packet-wait timeout Giztest
+
+```sh
+go test -count=1 -run '^TestDoubaoASRPacketWaitTimeoutGiztest$' ./cmd/internal/server
+```
+
+Real Server, Edge, WebRTC, AudioDock, `doubaoasr` + Doubao SDK, Eino, and `giztest` run the three scenarios under `tests/gizclaw-e2e/testdata/doubao-asr-timeout/` against a local loopback WebSocket/HTTP protocol fixture without cloud credentials or Docker:
+
+- `ptt-bare-cancel.giztest.yaml`: sends push-to-talk audio followed by `peer_stream.cancel_input: true` (bare control-only canceled EOS without audio EOS) and verifies the ASR socket closes before its timeout guard fires, no assistant reply or error is emitted, and a follow-up push-to-talk turn succeeds on the same runtime.
+- `realtime-interim-timeout.giztest.yaml`: emits an unconfirmed realtime interim hypothesis followed by provider code `45000081` and verifies the interim closes cleanly, ASR reopens on the same input stream, and the definite transcript and reply complete without failing Eino or restarting the runtime.
+- `ptt-uplink-stall.giztest.yaml`: commits a definite push-to-talk utterance mid-turn, injects provider code `45000081` before audio EOS, and verifies ASR reopens without duplicate BOS, preserves the `doubao asr: attempt failed` WARN diagnostic, delivers the combined turn reply, and handles a follow-up turn on the same runtime.
+
+Set `GIZCLAW_DOUBAO_ASR_TIMEOUT_EVIDENCE` to retain reports. The regression has no build tag and runs in ordinary Go and race suites.
+
 ## Docker image sources
 
 Go, Runtime and Mem0 build bases, release package-validation containers, and
@@ -1633,11 +1647,21 @@ conventions:
 - `peer_stream.empty_input: true` is valid for `push-to-talk` only. It sends
   control-only BOS/EOS on one StreamID without opening an audio channel or
   sending frames, matching a device released before its first captured frame.
-  It cannot combine with `input`, `require_text`, `require_audio`,
-  `interrupt_after`, or `completion: first_response`. Default completion
-  observes the `idle_timeout` quiet window after sending (250 ms when omitted)
-  and rejects assistant text or audio. No reply EOS is required.
+  It cannot combine with `input`, `cancel_input`, `require_text`,
+  `require_audio`, `interrupt_after`, or `completion: first_response`. Default
+  completion observes the `idle_timeout` quiet window after sending (250 ms
+  when omitted) and rejects assistant text or audio. No reply EOS is required.
   `completion: input_sent` only confirms delivery of the input.
+- `peer_stream.cancel_input: true` is valid for `push-to-talk` with audio
+  `input` only. It sends control BOS, audio BOS, and the audio packets on one
+  StreamID, then terminates the turn with a bare control-only `canceled` EOS
+  without an audio EOS, matching device mid-capture cancellation. It cannot
+  combine with `empty_input`, `overlap_input`, `require_text`, `require_audio`,
+  `interrupt_after`, `wait_for_history`, `terminal_label`, `reply_observation`,
+  `expect_terminal_error`, `measure_first_packet`, or
+  `completion: first_response`. Default completion observes the `idle_timeout`
+  quiet window (250 ms when omitted), accepts a matching `canceled` transcript
+  EOS echo, and rejects assistant content or unexpected terminal errors.
 - `peer_stream.trim_trailing_silence: true` is valid for `push-to-talk` with
   audio `input` only: before the turn is sent, the runner drops every Opus
   packet after the last voiced one (decoded peak of about -30 dBFS or more),

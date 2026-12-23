@@ -145,3 +145,30 @@ func TestOverlapInputContract(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelInputContract(t *testing.T) {
+	valid := validDocument + "  - id: cancel\n    client: peer\n    peer_stream:\n      mode: push-to-talk\n      input: audio\n      cancel_input: true\n      hold_before_audio: 0ms\n      idle_timeout: 500ms\n"
+	if _, err := LoadDocument(writeTestDocument(t, valid), nil); err != nil {
+		t.Fatalf("valid cancel_input document rejected: %v", err)
+	}
+	for name, doc := range map[string]string{
+		"realtime":         strings.Replace(valid, "mode: push-to-talk", "mode: realtime", 1),
+		"text":             strings.Replace(valid, "mode: push-to-talk", "mode: text", 1),
+		"missing_input":    strings.Replace(valid, "      input: audio\n", "", 1),
+		"empty_input":      valid + "      empty_input: true\n",
+		"overlap_input":    valid + "      overlap_input: true\n",
+		"require_text":     valid + "      require_text: false\n",
+		"require_audio":    valid + "      require_audio: false\n",
+		"interrupt_after":  valid + "      interrupt_after: 1s\n",
+		"wait_for_history": valid + "      wait_for_history: true\n",
+		"terminal_label":   valid + "      terminal_label: transcript\n",
+		"first_response":   valid + "      completion: first_response\n",
+		"reply_obs":        valid + "      reply_observation: 250ms\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadDocument(writeTestDocument(t, doc), nil); err == nil {
+				t.Fatalf("accepted invalid cancel_input document (%s)", name)
+			}
+		})
+	}
+}

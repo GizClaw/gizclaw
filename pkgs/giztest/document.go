@@ -181,9 +181,15 @@ type PeerStreamOperation struct {
 	// matching a press released before any PCM is captured. It replaces Input.
 	// Unless completion is input_sent, the step observes a quiet window set by
 	// idle_timeout (250ms by default) and rejects assistant content.
-	EmptyInput bool   `json:"empty_input,omitempty" yaml:"empty_input,omitempty"`
-	Duration   string `json:"duration,omitempty" yaml:"duration,omitempty"`
-	Pacing     string `json:"pacing,omitempty" yaml:"pacing,omitempty"`
+	EmptyInput bool `json:"empty_input,omitempty" yaml:"empty_input,omitempty"`
+	// CancelInput sends push-to-talk control BOS, audio BOS, and audio packets,
+	// then terminates the turn with a bare control-only canceled EOS without an
+	// audio EOS, matching a device-initiated cancel mid-capture. Unless
+	// completion is input_sent, the step observes an idle_timeout quiet window
+	// (250ms by default) and rejects assistant content or unexpected errors.
+	CancelInput bool   `json:"cancel_input,omitempty" yaml:"cancel_input,omitempty"`
+	Duration    string `json:"duration,omitempty" yaml:"duration,omitempty"`
+	Pacing      string `json:"pacing,omitempty" yaml:"pacing,omitempty"`
 	// HoldBeforeAudio delays audio BOS after control BOS in PTT; default 500ms.
 	HoldBeforeAudio string `json:"hold_before_audio,omitempty" yaml:"hold_before_audio,omitempty"`
 	// MeasureFirstPacket tags the first nonempty Opus packet of an input_sent
@@ -1029,7 +1035,7 @@ func collectReferences(v any) []string {
 func validatePeerStreamStep(step Step, finalizer bool) error {
 	op := step.PeerStream
 	if expected := op.ExpectedTerminalError; expected != nil {
-		if op.Mode == "listen" || op.EmptyInput || op.OverlapInput || op.InterruptAfter != "" ||
+		if op.Mode == "listen" || op.EmptyInput || op.CancelInput || op.OverlapInput || op.InterruptAfter != "" ||
 			(op.Completion != "" && op.Completion != "terminal") || op.WaitForHistory || op.ReplyObservation != "" ||
 			op.Session != "" || op.KeepOpen || op.AwaitRearm != "" || op.TerminalLabel != "" {
 			return fmt.Errorf("step %s expect_terminal_error requires a single input turn with terminal completion", step.ID)
@@ -1056,7 +1062,7 @@ func validatePeerStreamStep(step Step, finalizer bool) error {
 			}
 		}
 	}
-	if op.MeasureFirstPacket && (op.Mode != "push-to-talk" || op.Completion != "input_sent" || op.EmptyInput || op.OverlapInput || op.InterruptAfter != "") {
+	if op.MeasureFirstPacket && (op.Mode != "push-to-talk" || op.Completion != "input_sent" || op.EmptyInput || op.CancelInput || op.OverlapInput || op.InterruptAfter != "") {
 		return fmt.Errorf("step %s measure_first_packet requires nonempty push-to-talk input_sent without overlap or interruption", step.ID)
 	}
 	if op.HoldBeforeAudio != "" {
@@ -1068,7 +1074,7 @@ func validatePeerStreamStep(step Step, finalizer bool) error {
 		}
 	}
 	if op.ReplyObservation != "" {
-		if op.EmptyInput || op.OverlapInput || (op.Completion != "" && op.Completion != "terminal") || (op.TerminalLabel != "" && op.TerminalLabel != "assistant") {
+		if op.EmptyInput || op.CancelInput || op.OverlapInput || (op.Completion != "" && op.Completion != "terminal") || (op.TerminalLabel != "" && op.TerminalLabel != "assistant") {
 			return fmt.Errorf("step %s reply_observation requires nonempty assistant terminal completion", step.ID)
 		}
 		if delay, err := time.ParseDuration(op.ReplyObservation); err != nil || delay <= 0 {
@@ -1088,7 +1094,7 @@ func validatePeerStreamStep(step Step, finalizer bool) error {
 		if op.Label != "" {
 			return fmt.Errorf("step %s overlap_input does not support label", step.ID)
 		}
-		if (op.Mode != "push-to-talk" && op.Mode != "realtime" && op.Mode != "text") || op.EmptyInput || op.Input == nil {
+		if (op.Mode != "push-to-talk" && op.Mode != "realtime" && op.Mode != "text") || op.EmptyInput || op.CancelInput || op.Input == nil {
 			return fmt.Errorf("step %s overlap_input requires audio or two text messages", step.ID)
 		}
 		if op.Mode == "text" {
@@ -1146,6 +1152,9 @@ func validatePeerStreamStep(step Step, finalizer bool) error {
 		if step.PeerStream.Input != nil {
 			return fmt.Errorf("step %s peer_stream empty_input cannot set input", step.ID)
 		}
+		if step.PeerStream.CancelInput {
+			return fmt.Errorf("step %s peer_stream empty_input cannot set cancel_input", step.ID)
+		}
 		if step.PeerStream.RequireText != nil || step.PeerStream.RequireAudio != nil {
 			return fmt.Errorf("step %s peer_stream empty_input has no required response: remove require_text and require_audio", step.ID)
 		}
@@ -1157,6 +1166,26 @@ func validatePeerStreamStep(step Step, finalizer bool) error {
 		}
 	} else if step.PeerStream.Input == nil && step.PeerStream.Mode != "listen" {
 		return fmt.Errorf("step %s peer_stream requires input", step.ID)
+	}
+	if step.PeerStream.CancelInput {
+		if step.PeerStream.Mode != "push-to-talk" {
+			return fmt.Errorf("step %s peer_stream cancel_input requires push-to-talk mode", step.ID)
+		}
+		if step.PeerStream.Input == nil {
+			return fmt.Errorf("step %s peer_stream cancel_input requires audio input", step.ID)
+		}
+		if step.PeerStream.RequireText != nil || step.PeerStream.RequireAudio != nil {
+			return fmt.Errorf("step %s peer_stream cancel_input has no required response: remove require_text and require_audio", step.ID)
+		}
+		if step.PeerStream.InterruptAfter != "" {
+			return fmt.Errorf("step %s peer_stream cancel_input has no response to interrupt", step.ID)
+		}
+		if step.PeerStream.WaitForHistory || step.PeerStream.TerminalLabel != "" {
+			return fmt.Errorf("step %s peer_stream cancel_input cannot wait for history or terminal_label", step.ID)
+		}
+		if step.PeerStream.Completion == "first_response" {
+			return fmt.Errorf("step %s peer_stream cancel_input cannot use first_response completion", step.ID)
+		}
 	}
 	if step.PeerStream.TrimTrailingSilence {
 		if step.PeerStream.Mode != "push-to-talk" {
