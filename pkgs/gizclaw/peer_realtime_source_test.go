@@ -418,3 +418,89 @@ func TestPeerRealtimeSourceConcurrentOpenReportsRouteOnce(t *testing.T) {
 		t.Fatalf("replacement callbacks = %d, want 1", got)
 	}
 }
+
+func TestPeerRealtimeSourceBareControlErrorEOSClearsAudioRoute(t *testing.T) {
+	var replaced []peerAudioInputRoute
+	source := newPeerRealtimeSourceWithRouteReplacement(nil, func(_ context.Context, route peerAudioInputRoute) error {
+		replaced = append(replaced, route)
+		return nil
+	}, genx.WithRealtimeStreamDelay(0))
+	input, err := source.OpenAgentInput(t.Context())
+	if err != nil {
+		t.Fatalf("OpenAgentInput(first) error = %v", err)
+	}
+	if err := source.Push(t.Context(), &genx.MessageChunk{
+		Part: &genx.Blob{MIMEType: "audio/opus"},
+		Ctrl: &genx.StreamCtrl{StreamID: "demo-1", BeginOfStream: true},
+	}); err != nil {
+		t.Fatalf("Push(audio BOS) error = %v", err)
+	}
+	if _, err := input.Next(); err != nil {
+		t.Fatalf("Next(audio BOS) error = %v", err)
+	}
+
+	// Normal bare control EOS must not clear the audio route before audio EOS drains.
+	if err := source.Push(t.Context(), &genx.MessageChunk{
+		Ctrl: &genx.StreamCtrl{StreamID: "demo-1", EndOfStream: true},
+	}); err != nil {
+		t.Fatalf("Push(normal control EOS) error = %v", err)
+	}
+	if _, err := input.Next(); err != nil {
+		t.Fatalf("Next(normal control EOS) error = %v", err)
+	}
+	if err := source.Push(t.Context(), &genx.MessageChunk{
+		Part: &genx.Blob{MIMEType: "audio/opus", Data: []byte{1, 2}},
+		Ctrl: &genx.StreamCtrl{StreamID: "audio"},
+	}); err != nil {
+		t.Fatalf("Push(audio after normal control EOS) error = %v", err)
+	}
+	bound, err := input.Next()
+	if err != nil {
+		t.Fatalf("Next(bound audio) error = %v", err)
+	}
+	if bound.Ctrl == nil || bound.Ctrl.StreamID != "demo-1" {
+		t.Fatalf("bound audio StreamID = %#v, want demo-1", bound.Ctrl)
+	}
+
+	// Bare control cancel/error EOS terminates the active audio route immediately.
+	if err := source.Push(t.Context(), &genx.MessageChunk{
+		Ctrl: &genx.StreamCtrl{StreamID: "demo-1", EndOfStream: true, ErrorCode: "canceled", Error: "canceled"},
+	}); err != nil {
+		t.Fatalf("Push(cancel control EOS) error = %v", err)
+	}
+	cancelChunk, err := input.Next()
+	if err != nil {
+		t.Fatalf("Next(cancel control EOS) error = %v", err)
+	}
+	if cancelChunk.Ctrl == nil || cancelChunk.Ctrl.ErrorCode != "canceled" {
+		t.Fatalf("cancel chunk ctrl = %#v", cancelChunk.Ctrl)
+	}
+
+	// Late RTP audio packets arriving after bare control cancel must be dropped.
+	if err := source.Push(t.Context(), &genx.MessageChunk{
+		Part: &genx.Blob{MIMEType: "audio/opus", Data: []byte{3, 4}},
+		Ctrl: &genx.StreamCtrl{StreamID: "audio"},
+	}); err != nil {
+		t.Fatalf("Push(late audio after cancel) error = %v", err)
+	}
+	if err := source.Push(t.Context(), &genx.MessageChunk{
+		Ctrl: &genx.StreamCtrl{StreamID: "demo-2", BeginOfStream: true},
+	}); err != nil {
+		t.Fatalf("Push(demo-2 BOS) error = %v", err)
+	}
+	nextChunk, err := input.Next()
+	if err != nil {
+		t.Fatalf("Next(demo-2 BOS) error = %v", err)
+	}
+	if nextChunk.Ctrl == nil || nextChunk.Ctrl.StreamID != "demo-2" || !nextChunk.IsBeginOfStream() {
+		t.Fatalf("expected late audio to be dropped and receive demo-2 BOS, got %#v", nextChunk)
+	}
+
+	// Reloading input must not emit stale route replacement for the canceled audio route.
+	if _, err := source.OpenAgentInput(t.Context()); err != nil {
+		t.Fatalf("OpenAgentInput(reload) error = %v", err)
+	}
+	if len(replaced) != 0 {
+		t.Fatalf("unexpected route replacement callbacks after bare cancel: %#v", replaced)
+	}
+}

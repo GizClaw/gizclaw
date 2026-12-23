@@ -268,7 +268,7 @@ func (session *session) run() {
 					if chunk.Ctrl != nil {
 						audioErr = chunk.Ctrl.Error
 					}
-					if audioErr != "" && audioErr != "interrupted" {
+					if audioErr != "" && !isInputRouteCancellation(chunk.Ctrl) {
 						inputFailure = fmt.Errorf("eino: input audio Stream failed: %w", genx.StreamError(chunk.Ctrl))
 						break
 					}
@@ -292,6 +292,12 @@ func (session *session) run() {
 			}
 			if _, ok := supersededInputIDs[streamID]; ok {
 				delete(supersededInputIDs, streamID)
+				continue
+			}
+			if !inText && activeInputID == "" && chunk.IsBeginOfStream() {
+				pendingBOS = slices.DeleteFunc(pendingBOS, func(begin *genx.MessageChunk) bool {
+					return messageStreamID(begin) == streamID
+				})
 				continue
 			}
 		}
@@ -336,6 +342,13 @@ func (session *session) run() {
 			streamID := messageStreamID(chunk)
 			if streamID == "" || activeInputID == "" || streamID == activeInputID {
 				if terminalErr := genx.StreamError(chunk.Ctrl); terminalErr != nil {
+					if streamID != "" && isInputRouteCancellation(chunk.Ctrl) {
+						text.Reset()
+						parts = nil
+						inText = false
+						activeInputID = ""
+						continue
+					}
 					inputFailure = fmt.Errorf("eino: input text Stream failed: %w", genx.StreamError(chunk.Ctrl))
 					break
 				}
@@ -1138,8 +1151,29 @@ func isStreamEnd(err error) bool {
 	return err == nil || genx.IsStreamDone(err, buffer.ErrIteratorDone)
 }
 
+func isInputRouteCancellation(ctrl *genx.StreamCtrl) bool {
+	if ctrl == nil {
+		return false
+	}
+	if errors.Is(ctrl.ErrorCause, context.Canceled) {
+		return true
+	}
+	switch strings.ToUpper(strings.TrimSpace(ctrl.ErrorCode)) {
+	case "STREAM_INTERRUPTED", "CANCELED", "CANCELLED", "CONTEXT_CANCELED", "CONTEXT_CANCELLED", "STREAM_CANCELED", "STREAM_CANCELLED":
+		return true
+	case "":
+		switch strings.ToLower(strings.TrimSpace(ctrl.Error)) {
+		case "interrupted", "canceled", "cancelled", context.Canceled.Error():
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func isInterruptedTextInputEnd(chunk *genx.MessageChunk) bool {
-	if chunk == nil || chunk.Ctrl == nil || !chunk.IsEndOfStream() || chunk.Ctrl.Error != "interrupted" || messageStreamID(chunk) == "" {
+	if chunk == nil || chunk.Ctrl == nil || !chunk.IsEndOfStream() || !isInputRouteCancellation(chunk.Ctrl) || messageStreamID(chunk) == "" {
 		return false
 	}
 	_, ok := chunk.Part.(genx.Text)
